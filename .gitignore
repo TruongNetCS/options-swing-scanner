@@ -1,0 +1,6 @@
+.env
+.venv/
+__pycache__/
+intraday_cache/
+catalyst_cache.json
+earnings_cache.json
