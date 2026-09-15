@@ -1,5 +1,8 @@
 import os
 import json
+import hashlib
+
+from pathlib import Path
 
 from claude_usage import (
     extract_token_usage
@@ -20,6 +23,120 @@ ANTHROPIC_API_KEY = os.getenv(
 client = Anthropic(
     api_key=ANTHROPIC_API_KEY
 )
+
+
+VOLUME_CACHE_FILE = Path(__file__).with_name(
+    "volume_analysis_cache.json"
+)
+VOLUME_CACHE_VERSION = "2026-09-09-v1"
+VOLUME_MODEL = "claude-sonnet-5"
+
+
+def _zero_token_usage():
+    return {
+        "input_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "total_tokens": 0
+    }
+
+
+def load_volume_cache():
+    if not VOLUME_CACHE_FILE.exists():
+        return {}
+
+    try:
+        with VOLUME_CACHE_FILE.open("r", encoding="utf-8") as file:
+            cache = json.load(file)
+        return cache if isinstance(cache, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_volume_cache(cache):
+    """Best-effort atomic cache write; analysis survives cache failures."""
+
+    temporary_file = VOLUME_CACHE_FILE.with_suffix(".tmp")
+
+    try:
+        with temporary_file.open("w", encoding="utf-8") as file:
+            json.dump(cache, file, indent=2, ensure_ascii=False)
+        temporary_file.replace(VOLUME_CACHE_FILE)
+        return True
+    except OSError:
+        try:
+            temporary_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def build_volume_cache_key(payload):
+    fingerprint = {
+        "cache_version": VOLUME_CACHE_VERSION,
+        "model": VOLUME_MODEL,
+        "payload": payload
+    }
+    canonical = json.dumps(
+        fingerprint,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def validate_volume_result(result, expected_ticker):
+    if not isinstance(result, dict):
+        return False, "response is not a JSON object"
+
+    if str(result.get("ticker", "")).strip().upper() != str(
+        expected_ticker
+    ).strip().upper():
+        return False, "ticker mismatch"
+
+    if result.get("confidence") not in {"HIGH", "MODERATE", "LOW"}:
+        return False, "invalid confidence"
+
+    for field in ("summary", "entry_assessment", "main_volume_risk"):
+        value = result.get(field)
+        if not isinstance(value, str) or len(value.strip()) < 10:
+            return False, f"invalid {field}"
+
+    return True, None
+
+
+def _finalize_volume_result(
+    result,
+    stock,
+    entry_structure,
+    target_structure,
+    token_usage,
+    cache_hit
+):
+    result = dict(result)
+    stop_structure = calculate_stop_structure(stock)
+    scoring = calculate_volume_score(
+        entry_structure,
+        stop_structure,
+        target_structure
+    )
+
+    result.update({
+        "entry_structure": entry_structure,
+        "stop_structure": stop_structure,
+        "target_structure": target_structure,
+        "volume_score": scoring["volume_score"],
+        "volume_bias": scoring["volume_bias"],
+        "token_usage": token_usage,
+        "cache_hit": cache_hit
+    })
+
+    return result
 
 
 # ==========================================
@@ -682,6 +799,107 @@ def build_volume_payload(
     # FINAL CLAUDE PAYLOAD
     # ==========================================
 
+    target_validation = stock.get(
+        "volume_target_validation",
+        {}
+    ) or {}
+
+    compact_target_results = {}
+
+    for target_name, target_result in (
+        target_validation.get(
+            "targets",
+            {}
+        ).items()
+    ):
+        nearest_barrier = target_result.get(
+            "nearest_barrier"
+        )
+
+        compact_target_results[target_name] = {
+            "status": target_result.get(
+                "status"
+            ),
+            "coverage_status": target_result.get(
+                "coverage_status"
+            ),
+            "barrier_status": target_result.get(
+                "barrier_status"
+            ),
+            "reason": target_result.get(
+                "reason"
+            ),
+            "base_coverage_pct":
+                target_result.get(
+                    "base_coverage_pct"
+                ),
+            "coverage_pct": target_result.get(
+                "coverage_pct"
+            ),
+            "coverage_source":
+                target_result.get(
+                    "coverage_source"
+                ),
+            "extension_status": target_result.get(
+                "extension_status"
+            ),
+            "profile_boundary":
+                target_result.get(
+                    "profile_boundary"
+                ),
+            "barrier_count": target_result.get(
+                "barrier_count"
+            ),
+            "nearest_barrier": nearest_barrier,
+            "barriers": target_result.get(
+                "barriers",
+                []
+            )
+        }
+
+    compact_target_validation = {
+        "mode": target_validation.get(
+            "mode"
+        ),
+        "overall_status": target_validation.get(
+            "overall_status"
+        ),
+        "coverage_status": target_validation.get(
+            "coverage_status"
+        ),
+        "barrier_status": target_validation.get(
+            "barrier_status"
+        ),
+        "extension_status": target_validation.get(
+            "extension_status"
+        ),
+        "extension_fetch_status": target_validation.get(
+            "extension_fetch_status"
+        ),
+        "extension_coverage_gain_targets":
+            target_validation.get(
+                "extension_coverage_gain_targets",
+                []
+            ),
+        "extension_sessions_used":
+            target_validation.get(
+                "extension_sessions_used"
+            ),
+        "base_profile_low": target_validation.get(
+            "base_profile_low"
+        ),
+        "base_profile_high": target_validation.get(
+            "base_profile_high"
+        ),
+        "profile_low": target_validation.get(
+            "profile_low"
+        ),
+        "profile_high": target_validation.get(
+            "profile_high"
+        ),
+        "targets": compact_target_results
+    }
+
     payload = {
 
         "ticker":
@@ -709,6 +927,31 @@ def build_volume_payload(
                     "entry"
                 ),
 
+            "entry_method":
+                stock.get(
+                    "entry_method"
+                ),
+
+            "entry_range_status":
+                stock.get(
+                    "entry_range_status"
+                ),
+
+            "entry_range_low":
+                stock.get(
+                    "entry_range_low"
+                ),
+
+            "entry_range_high":
+                stock.get(
+                    "entry_range_high"
+                ),
+
+            "entry_breakout_level":
+                stock.get(
+                    "entry_breakout_level"
+                ),
+
             "stop":
                 stock.get(
                     "stop"
@@ -732,7 +975,10 @@ def build_volume_payload(
             relevant_clusters,
 
         "reference_level_relationships":
-            claude_comparisons
+            claude_comparisons,
+
+        "target_validation":
+            compact_target_validation
     }
 
 
@@ -749,6 +995,28 @@ def calculate_entry_structure(
     Python controls entry geometry and scoring.
     Claude does not classify the entry.
     """
+
+    selected_entry_zone = stock.get(
+        "entry_volume_zone"
+    ) or {}
+
+    if (
+            stock.get("entry_range_status")
+            == "VALIDATED"
+            and selected_entry_zone.get("strength")
+            == "STRONG"
+    ):
+        selected_timeframes = set(
+            selected_entry_zone.get(
+                "timeframes",
+                []
+            )
+        )
+
+        if len(selected_timeframes) >= 3:
+            return "STRONGLY FAVORABLE"
+
+        return "MILDLY FAVORABLE"
 
     comparisons = stock.get(
         "volume_level_comparisons",
@@ -1586,6 +1854,28 @@ def analyze_volume_structure(
         "target_structure"
     ] = target_structure
 
+    cache_key = build_volume_cache_key(payload)
+    cached_result = load_volume_cache().get(cache_key)
+
+    is_valid_cache, _ = validate_volume_result(
+        cached_result,
+        stock.get("ticker")
+    )
+
+    if is_valid_cache:
+        print(
+            f"{stock.get('ticker')}: Using cached "
+            "Claude volume analysis."
+        )
+        return _finalize_volume_result(
+            cached_result,
+            stock,
+            entry_structure,
+            target_structure,
+            _zero_token_usage(),
+            cache_hit=True
+        )
+
     prompt_instructions = """
     You are interpreting higher-timeframe volume
     structure for an options swing trade.
@@ -1614,6 +1904,46 @@ def analyze_volume_structure(
 
     Use only supplied data. Do not invent levels,
     events, probabilities, or future movement.
+
+    When setup.entry_range_status is VALIDATED,
+    the actionable entry is the supplied tight
+    setup.entry_range_low to setup.entry_range_high.
+
+    VOLUME_SUPPORT_RANGE and
+    VOLUME_REJECTION_RANGE are pullback/retest
+    ranges around accepted volume structure.
+
+    TECHNICAL_BREAKOUT_RANGE and
+    TECHNICAL_BREAKDOWN_RANGE are confirmation
+    ranges beginning at setup.entry_breakout_level.
+
+    setup.entry is the conservative
+    risk-calculation reference for the range, not a
+    single executable price. Otherwise, there is no
+    validated entry range.
+
+    TARGET VALIDATION CONTEXT
+    =========================
+
+    target_validation is a deterministic,
+    report-only audit of T1 and T2 separately.
+
+    base_coverage_pct measures coverage from the
+    production 20D / 60D / 120D profiles.
+
+    coverage_pct may include bounded extended
+    validation history when coverage_source is
+    EXTENDED. Extended history is historical
+    context, not predictive evidence.
+
+    You may accurately mention target_validation
+    in the written target-path discussion, but it
+    must not change confidence, entry_structure,
+    target_structure, volume_bias, or any score.
+
+    Never describe a single-timeframe acceptance
+    level as a confirmed barrier. Respect each
+    supplied per-target status and reason.
 
     GEOMETRY
     ========
@@ -1748,7 +2078,7 @@ def analyze_volume_structure(
 
     response = client.messages.create(
 
-        model="claude-sonnet-5",
+        model=VOLUME_MODEL,
 
         # Give the structured JSON response
         # plenty of output room.
@@ -1865,75 +2195,33 @@ def analyze_volume_structure(
         text
     )
 
+    valid_result, validation_reason = validate_volume_result(
+        result,
+        stock.get("ticker")
+    )
+
+    if not valid_result:
+        raise RuntimeError(
+            "Claude volume response failed validation: "
+            f"{validation_reason}"
+        )
+
+    cache = load_volume_cache()
+    cache[cache_key] = {
+        key: result[key]
+        for key in VOLUME_ANALYSIS_SCHEMA["required"]
+    }
+    save_volume_cache(cache)
+
     # ==========================================
     # DETERMINISTIC ENTRY CLASSIFICATION
     # ==========================================
 
-    result[
-        "entry_structure"
-    ] = entry_structure
-
-    result[
-        "target_structure"
-    ] = target_structure
-
-    # ==========================================
-    # VALIDATE VOLUME SCORE
-    # ==========================================
-
-    # ==========================================
-    # DETERMINISTIC VOLUME SCORE
-    # ==========================================
-
-    # ==========================================
-    # DETERMINISTIC STOP CLASSIFICATION
-    # ==========================================
-
-    stop_structure = (
-        calculate_stop_structure(
-            stock
-        )
+    return _finalize_volume_result(
+        result,
+        stock,
+        entry_structure,
+        target_structure,
+        token_usage,
+        cache_hit=False
     )
-
-    result[
-        "stop_structure"
-    ] = stop_structure
-
-    result[
-        "target_structure"
-    ] = target_structure
-
-    # ==========================================
-    # DETERMINISTIC VOLUME SCORE
-    # ==========================================
-
-    volume_scoring = (
-        calculate_volume_score(
-
-            result[
-                "entry_structure"
-            ],
-
-            stop_structure,
-
-            target_structure
-        )
-    )
-
-    result[
-        "volume_score"
-    ] = volume_scoring[
-        "volume_score"
-    ]
-
-    result[
-        "volume_bias"
-    ] = volume_scoring[
-        "volume_bias"
-    ]
-
-    result[
-        "token_usage"
-    ] = token_usage
-
-    return result

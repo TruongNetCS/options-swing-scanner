@@ -293,7 +293,12 @@ def calculate_setup_score(setup):
         return {
             "score": 0,
             "grade": "REJECT",
-            "reasons": reasons
+            "reasons": reasons,
+            "raw_score_before_structure": 0,
+            "score_before_final_bounds": 0,
+            "pre_structure_cap_applied": False,
+            "final_cap_applied": False,
+            "score_cap_applied": False
         }
 
     # =================================
@@ -606,6 +611,10 @@ def calculate_setup_score(setup):
     # CAP SCORE AT 100
     # =================================
 
+    raw_score_before_structure = score
+    pre_structure_cap_applied = not (
+        0 <= raw_score_before_structure <= 100
+    )
     score = max(0, min(score, 100))
     # =================================
     # 8. PRICE STRUCTURE ADJUSTMENT
@@ -674,6 +683,11 @@ def calculate_setup_score(setup):
     # FINAL SCORE BOUNDS
     # ==========================================
 
+    score_before_final_bounds = score
+    final_cap_applied = not (
+        0 <= score_before_final_bounds <= 100
+    )
+
     score = max(
         0,
         min(
@@ -709,7 +723,19 @@ def calculate_setup_score(setup):
     return {
         "score": score,
         "grade": grade,
-        "reasons": reasons
+        "reasons": reasons,
+        "raw_score_before_structure":
+            raw_score_before_structure,
+        "score_before_final_bounds":
+            score_before_final_bounds,
+        "pre_structure_cap_applied":
+            pre_structure_cap_applied,
+        "final_cap_applied":
+            final_cap_applied,
+        "score_cap_applied": (
+            pre_structure_cap_applied
+            or final_cap_applied
+        )
     }
 
     return df
@@ -911,28 +937,67 @@ def calculate_relative_strength(stock_df, spy_df):
     over 5 trading days and 20 trading days.
     """
 
-    # Make sure we have enough data
-    if len(stock_df) < 21 or len(spy_df) < 21:
+    stock_prices = stock_df[["date", "close"]].copy()
+    spy_prices = spy_df[["date", "close"]].copy()
+
+    stock_prices["session"] = pd.to_datetime(
+        stock_prices["date"],
+        errors="coerce"
+    ).dt.date
+    spy_prices["session"] = pd.to_datetime(
+        spy_prices["date"],
+        errors="coerce"
+    ).dt.date
+
+    stock_prices = (
+        stock_prices
+        .dropna(subset=["session", "close"])
+        .drop_duplicates(subset=["session"], keep="last")
+    )
+    spy_prices = (
+        spy_prices
+        .dropna(subset=["session", "close"])
+        .drop_duplicates(subset=["session"], keep="last")
+    )
+
+    aligned = (
+        stock_prices[["session", "close"]]
+        .merge(
+            spy_prices[["session", "close"]],
+            on="session",
+            how="inner",
+            suffixes=("_stock", "_spy")
+        )
+        .sort_values("session")
+        .reset_index(drop=True)
+    )
+
+    # Make sure the two return windows use the exact same sessions.
+    if len(aligned) < 21:
         return {
             "stock_return_5d": 0,
             "spy_return_5d": 0,
             "relative_strength_5d": 0,
             "stock_return_20d": 0,
             "spy_return_20d": 0,
-            "relative_strength_20d": 0
+            "relative_strength_20d": 0,
+            "alignment_status": "INSUFFICIENT",
+            "aligned_session_count": len(aligned),
+            "first_aligned_session": None,
+            "last_aligned_session": None
         }
 
     # Latest prices
-    stock_current = stock_df["close"].iloc[-1]
-    spy_current = spy_df["close"].iloc[-1]
+    stock_current = aligned["close_stock"].iloc[-1]
+    spy_current = aligned["close_spy"].iloc[-1]
 
     # Prices 5 trading days ago
-    stock_5d_ago = stock_df["close"].iloc[-6]
-    spy_5d_ago = spy_df["close"].iloc[-6]
+    stock_5d_ago = aligned["close_stock"].iloc[-6]
+    spy_5d_ago = aligned["close_spy"].iloc[-6]
 
     # Prices 20 trading days ago
-    stock_20d_ago = stock_df["close"].iloc[-21]
-    spy_20d_ago = spy_df["close"].iloc[-21]
+    stock_20d_ago = aligned["close_stock"].iloc[-21]
+    spy_20d_ago = aligned["close_spy"].iloc[-21]
 
     # -----------------------------
     # 5-DAY RETURNS
@@ -987,6 +1052,15 @@ def calculate_relative_strength(stock_df, spy_df):
         "relative_strength_20d": round(
             relative_strength_20d,
             2
+        ),
+
+        "alignment_status": "ALIGNED",
+        "aligned_session_count": len(aligned),
+        "first_aligned_session": (
+            aligned["session"].iloc[-21].isoformat()
+        ),
+        "last_aligned_session": (
+            aligned["session"].iloc[-1].isoformat()
         )
     }
 

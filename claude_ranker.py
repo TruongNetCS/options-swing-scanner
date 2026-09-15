@@ -105,22 +105,35 @@ def save_catalyst_cache(
     )
 
 
-    with temporary_file.open(
-        "w",
-        encoding="utf-8"
-    ) as file:
+    try:
+        with temporary_file.open(
+            "w",
+            encoding="utf-8"
+        ) as file:
 
-        json.dump(
-            cache,
-            file,
-            indent=2,
-            ensure_ascii=False
+            json.dump(
+                cache,
+                file,
+                indent=2,
+                ensure_ascii=False
+            )
+
+
+        temporary_file.replace(
+            CATALYST_CACHE_FILE
         )
 
+        return True
 
-    temporary_file.replace(
-        CATALYST_CACHE_FILE
-    )
+    except OSError:
+        try:
+            temporary_file.unlink(
+                missing_ok=True
+            )
+        except OSError:
+            pass
+
+        return False
 
 
 # ==========================================
@@ -315,10 +328,102 @@ def validate_catalyst_result(
             )
 
 
+    enum_fields = {
+        "catalyst_direction": {
+            "BULLISH", "BEARISH", "NEUTRAL", "MIXED"
+        },
+        "catalyst_strength": {
+            "STRONG", "MODERATE", "WEAK", "NONE"
+        },
+        "primary_catalyst_materiality": {
+            "HIGH", "MEDIUM", "LOW", "NONE"
+        },
+        "primary_catalyst_directness": {
+            "DIRECT", "INDIRECT", "NONE"
+        },
+        "contradictory_catalyst_materiality": {
+            "HIGH", "MEDIUM", "LOW", "NONE"
+        }
+    }
+
+    for field_name, allowed_values in enum_fields.items():
+        if result.get(field_name) not in allowed_values:
+            return False, f"{field_name} has an invalid value"
+
+    if not isinstance(
+        result.get("supports_technical_setup"),
+        bool
+    ):
+        return False, "supports_technical_setup is not boolean"
+
+    try:
+        catalyst_count = int(
+            result.get("independent_material_catalyst_count")
+        )
+    except (TypeError, ValueError):
+        return False, "independent catalyst count is invalid"
+
+    if not 0 <= catalyst_count <= 3:
+        return False, "independent catalyst count is outside 0-3"
+
+    if "catalyst_score" in result:
+        expected_strength = calculate_stable_catalyst_strength(
+            result["primary_catalyst_materiality"],
+            result["primary_catalyst_directness"],
+            catalyst_count
+        )
+        expected_score = calculate_stable_catalyst_score(
+            expected_strength
+        )
+
+        if result.get("catalyst_strength") != expected_strength:
+            return False, "cached catalyst strength is inconsistent"
+
+        if result.get("catalyst_score") != expected_score:
+            return False, "cached catalyst score is inconsistent"
+
     return (
         True,
         None
     )
+
+
+def build_unavailable_catalyst_result(ticker, reason):
+    """Fail-safe neutral result when Claude analysis is unavailable."""
+
+    return {
+        "ticker": ticker,
+        "catalyst_direction": "NEUTRAL",
+        "catalyst_strength": "NONE",
+        "raw_catalyst_strength": "NONE",
+        "primary_catalyst_materiality": "NONE",
+        "primary_catalyst_directness": "NONE",
+        "independent_material_catalyst_count": 0,
+        "contradictory_catalyst_materiality": "NONE",
+        "supports_technical_setup": False,
+        "catalyst_score": 10,
+        "summary": (
+            "Catalyst interpretation was unavailable; the candidate "
+            "remains technical-only and requires a fresh review."
+        ),
+        "main_catalyst": "No validated catalyst interpretation is available.",
+        "main_risk": (
+            "Catalyst context is incomplete because the analysis failed."
+        ),
+        "analysis_status": "UNAVAILABLE",
+        "failure_reason": reason,
+        "token_usage": {
+            "input_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 0,
+            "total_input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "total_tokens": 0
+        },
+        "claude_attempts": 0,
+        "cache_hit": False
+    }
 
 # ==========================================
 # COMBINE CLAUDE TOKEN USAGE
@@ -636,6 +741,22 @@ def analyze_candidate(
         cached_result = catalyst_cache.get(
             cache_key
         )
+
+
+        if isinstance(
+            cached_result,
+            dict
+        ):
+
+            cache_is_valid, _ = (
+                validate_catalyst_result(
+                    cached_result,
+                    ticker
+                )
+            )
+
+            if not cache_is_valid:
+                cached_result = None
 
 
         if isinstance(
@@ -1417,6 +1538,8 @@ def calculate_final_score(stock, catalyst):
 
         setup_type = "TECHNICAL-ONLY"
 
+    raw_final_score = final_score
+
     # Keep score between 0 and 100
     final_score = max(
         0,
@@ -1425,6 +1548,10 @@ def calculate_final_score(stock, catalyst):
 
     return {
         "final_score": final_score,
+        "raw_final_score": raw_final_score,
+        "score_cap_applied": (
+            raw_final_score != final_score
+        ),
         "adjustment": adjustment,
         "setup_type": setup_type
     }

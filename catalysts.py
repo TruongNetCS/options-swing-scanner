@@ -2,6 +2,11 @@ import os
 import re
 import time
 import requests
+import html
+import unicodedata
+
+from difflib import SequenceMatcher
+from urllib.parse import urlsplit, urlunsplit
 
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
@@ -42,9 +47,120 @@ DESCRIPTION_PRIMARY_WINDOW = 240
 MAX_SELECTED_ARTICLES = 8
 MAX_DIRECT_ARTICLES = 6
 
+NEWS_SIMILARITY_THRESHOLD = 0.78
+NEWS_TOKEN_OVERLAP_THRESHOLD = 0.72
+
+NEWS_DEDUPE_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "but", "by",
+    "for", "from", "has", "in", "is", "it", "of", "on", "or",
+    "that", "the", "this", "to", "was", "were", "will", "with"
+}
+
 # ==========================================
 # NEWS RELEVANCE HELPERS
 # ==========================================
+
+def clean_news_text(value):
+    """Repair common feed mojibake and normalize whitespace."""
+
+    if value is None:
+        return ""
+
+    cleaned = html.unescape(str(value))
+
+    if any(marker in cleaned for marker in ("Ã", "Â", "â€", "ðŸ")):
+        try:
+            cleaned = cleaned.encode("cp1252").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+
+    cleaned = unicodedata.normalize("NFKC", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _normalized_article_url(value):
+    if not value:
+        return ""
+
+    try:
+        parsed = urlsplit(str(value).strip())
+    except ValueError:
+        return ""
+
+    return urlunsplit((
+        parsed.scheme.lower(),
+        parsed.netloc.lower(),
+        parsed.path.rstrip("/"),
+        "",
+        ""
+    ))
+
+
+def _normalized_title(value):
+    return " ".join(
+        re.findall(r"[a-z0-9]+", clean_news_text(value).lower())
+    )
+
+
+def _title_tokens(value):
+    return {
+        token
+        for token in _normalized_title(value).split()
+        if token not in NEWS_DEDUPE_STOP_WORDS
+    }
+
+
+def _articles_are_duplicates(first, second):
+    first_url = _normalized_article_url(first.get("article_url"))
+    second_url = _normalized_article_url(second.get("article_url"))
+
+    if first_url and first_url == second_url:
+        return True
+
+    first_title = _normalized_title(first.get("title"))
+    second_title = _normalized_title(second.get("title"))
+
+    if not first_title or not second_title:
+        return False
+
+    if first_title == second_title:
+        return True
+
+    first_tokens = _title_tokens(first_title)
+    second_tokens = _title_tokens(second_title)
+    union = first_tokens | second_tokens
+
+    if not union:
+        return False
+
+    token_overlap = len(first_tokens & second_tokens) / len(union)
+    sequence_similarity = SequenceMatcher(
+        None,
+        first_title,
+        second_title
+    ).ratio()
+
+    return (
+        token_overlap >= NEWS_TOKEN_OVERLAP_THRESHOLD
+        and sequence_similarity >= NEWS_SIMILARITY_THRESHOLD
+    )
+
+
+def deduplicate_news_articles(articles):
+    """Keep the first/highest-priority copy of a repeated story."""
+
+    unique_articles = []
+
+    for article in articles:
+        if any(
+            _articles_are_duplicates(article, existing)
+            for existing in unique_articles
+        ):
+            continue
+
+        unique_articles.append(article)
+
+    return unique_articles
 
 def get_target_aliases(
     ticker
@@ -509,14 +625,12 @@ def get_recent_news(
                 {}
             )
 
-            title = article.get(
-                "title",
-                ""
+            title = clean_news_text(
+                article.get("title", "")
             )
 
-            description = article.get(
-                "description",
-                ""
+            description = clean_news_text(
+                article.get("description", "")
             )
 
             tickers = article.get(
@@ -707,9 +821,8 @@ def get_recent_news(
                     ""
                 ),
 
-                "publisher": publisher.get(
-                    "name",
-                    ""
+                "publisher": clean_news_text(
+                    publisher.get("name", "")
                 ),
 
                 "article_url": article.get(
@@ -739,6 +852,10 @@ def get_recent_news(
                 x["relevance_score"]
             ),
             reverse=True
+        )
+
+        articles = deduplicate_news_articles(
+            articles
         )
 
         # =====================================

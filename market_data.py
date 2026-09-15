@@ -11,6 +11,8 @@ from datetime import (
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
+from options_chain import get_market_session_close
+
 
 # ==========================================
 # ENVIRONMENT
@@ -31,6 +33,128 @@ ALPACA_SECRET_KEY = os.getenv(
 ALPACA_DATA_URL = (
     "https://data.alpaca.markets"
 )
+
+DAILY_ALIGNMENT_LOOKBACK_SESSIONS = 60
+DAILY_BAR_DELAY_MINUTES = 16
+
+
+def _daily_session_dates(df):
+    if df is None or df.empty or "date" not in df.columns:
+        return []
+
+    parsed = pd.to_datetime(
+        df["date"],
+        errors="coerce"
+    )
+
+    return [
+        value.date()
+        for value in parsed
+        if not pd.isna(value)
+    ]
+
+
+def validate_daily_session_alignment(
+    stock_df,
+    benchmark_df,
+    lookback_sessions=DAILY_ALIGNMENT_LOOKBACK_SESSIONS
+):
+    """
+    Validate a recent sequence of stock sessions against SPY.
+
+    A latest-date comparison alone cannot detect an internal missing
+    session, which would shift indicator and relative-strength windows.
+    """
+
+    stock_dates = _daily_session_dates(stock_df)
+    benchmark_dates = _daily_session_dates(benchmark_df)
+
+    if not stock_dates or not benchmark_dates:
+        return {
+            "status": "INVALID",
+            "reason": "DAILY_SESSION_HISTORY_UNAVAILABLE",
+            "expected_session": (
+                benchmark_dates[-1].isoformat()
+                if benchmark_dates else None
+            ),
+            "actual_session": (
+                stock_dates[-1].isoformat()
+                if stock_dates else None
+            ),
+            "expected_session_count": 0,
+            "aligned_session_count": 0,
+            "missing_sessions": [],
+            "unexpected_sessions": []
+        }
+
+    expected_dates = benchmark_dates[-lookback_sessions:]
+    expected_set = set(expected_dates)
+    first_expected = expected_dates[0]
+    last_expected = expected_dates[-1]
+    actual_dates = [
+        value
+        for value in stock_dates
+        if first_expected <= value <= last_expected
+    ]
+    actual_set = set(actual_dates)
+
+    missing = sorted(expected_set - actual_set)
+    unexpected = sorted(actual_set - expected_set)
+    aligned_count = len(expected_set & actual_set)
+
+    if stock_dates[-1] != benchmark_dates[-1]:
+        status = "REJECTED"
+        reason = "DAILY_SESSION_MISMATCH"
+    elif missing:
+        status = "REJECTED"
+        reason = "DAILY_SESSION_GAPS"
+    elif unexpected:
+        status = "REJECTED"
+        reason = "DAILY_UNEXPECTED_SESSIONS"
+    else:
+        status = "ALIGNED"
+        reason = None
+
+    return {
+        "status": status,
+        "reason": reason,
+        "expected_session": benchmark_dates[-1].isoformat(),
+        "actual_session": stock_dates[-1].isoformat(),
+        "first_validated_session": first_expected.isoformat(),
+        "expected_session_count": len(expected_dates),
+        "aligned_session_count": aligned_count,
+        "missing_sessions": [
+            value.isoformat() for value in missing
+        ],
+        "unexpected_sessions": [
+            value.isoformat() for value in unexpected
+        ]
+    }
+
+
+def is_daily_bar_complete(
+    session_date,
+    now_utc=None,
+    market_session_close=None,
+    delay_minutes=DAILY_BAR_DELAY_MINUTES
+):
+    """Use the official session close, including early closes."""
+
+    now_utc = now_utc or datetime.now(timezone.utc)
+
+    if market_session_close is None:
+        market_session_close = get_market_session_close(
+            session_date,
+            allow_missing=True
+        )
+
+    if market_session_close is None:
+        return False
+
+    return now_utc >= (
+        market_session_close
+        + timedelta(minutes=delay_minutes)
+    )
 
 
 # ==========================================
@@ -340,23 +464,24 @@ def get_daily_bars(
     # PROTECT AGAINST PARTIAL DAILY BAR
     # ======================================
 
-    market_data_safe = (
-
-        now_et.hour > 16
-
-        or (
-
-            now_et.hour == 16
-
-            and now_et.minute >= 15
-
-        )
-    )
-
-
     latest_date = (
         df.iloc[-1]["date"].date()
     )
+
+    market_data_safe = True
+
+    if latest_date == now_et.date():
+        try:
+            market_data_safe = is_daily_bar_complete(
+                latest_date
+            )
+        except Exception as error:
+            market_data_safe = False
+            print(
+                f"{ticker}: Could not verify the official "
+                "session close; treating the current daily bar "
+                f"as incomplete ({type(error).__name__})."
+            )
 
 
     if (

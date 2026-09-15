@@ -3,4 +3,7 @@
 __pycache__/
 intraday_cache/
 catalyst_cache.json
+volume_analysis_cache.json
+validation_signals.json
 earnings_cache.json
+earnings_history.json

@@ -1,5 +1,5 @@
 from earnings import (
-    get_next_earnings,
+    get_earnings_lookup,
     classify_earnings_risk
 )
 
@@ -10,7 +10,8 @@ from options_chain import (
 
 from claude_ranker import (
     analyze_candidate,
-    calculate_final_score
+    calculate_final_score,
+    build_unavailable_catalyst_result
 )
 
 from claude_volume import (
@@ -19,8 +20,22 @@ from claude_volume import (
 
 from volume_profile import (
     analyze_volume_profiles,
+    build_target_validation_context,
     compare_reference_levels,
     get_nearest_volume_zones
+)
+
+from integrity import (
+    build_candidate_integrity,
+    build_scan_integrity_summary
+)
+
+from volume_targets import (
+    build_entry_plan,
+    build_unavailable_target_validation,
+    calculate_entry_range_status,
+    plan_target_profile_extension,
+    validate_target_paths
 )
 
 import sys
@@ -33,6 +48,11 @@ from datetime import (
 )
 
 import numpy as np
+
+
+SCAN_AS_OF_UTC = datetime.now(
+    timezone.utc
+)
 
 # ==========================================
 # SAVE TERMINAL OUTPUT TO A FILE
@@ -52,29 +72,40 @@ class Tee:
             stream.flush()
 
 
-# Create scan_output.txt in the same folder as scanner.py
-output_file_path = Path(__file__).with_name("scan_output.txt")
-
-output_file = open(
-    output_file_path,
-    "w",
-    encoding="utf-8"
-)
-
 # Save original terminal output
 original_stdout = sys.stdout
 original_stderr = sys.stderr
 
-# Show output in PyCharm AND save it to the file
-sys.stdout = Tee(
-    original_stdout,
-    output_file
-)
+# Create scan_output.txt in the same folder as scanner.py.
+# A report-file failure must not prevent terminal analysis.
+output_file_path = Path(__file__).with_name("scan_output.txt")
 
-sys.stderr = Tee(
-    original_stderr,
-    output_file
-)
+try:
+    output_file = open(
+        output_file_path,
+        "w",
+        encoding="utf-8"
+    )
+except OSError as output_error:
+    output_file = None
+    print(
+        "Scan output file could not be opened; "
+        "continuing with terminal output only | "
+        f"{type(output_error).__name__}",
+        file=original_stderr
+    )
+
+# Show output in PyCharm AND save it to the file
+if output_file is not None:
+    sys.stdout = Tee(
+        original_stdout,
+        output_file
+    )
+
+    sys.stderr = Tee(
+        original_stderr,
+        output_file
+    )
 
 import textwrap
 
@@ -89,7 +120,23 @@ from config import (
 
 from catalysts import get_recent_news
 
-from market_data import get_daily_bars
+from market_data import (
+    get_daily_bars,
+    validate_daily_session_alignment
+)
+
+from reporting import (
+    build_candidate_actionability,
+    build_entry_lifecycle,
+    format_scan_summary_row,
+    get_candidate_bucket,
+    get_summary_rank_score
+)
+
+from historical_replay import (
+    reconcile_saved_signals,
+    save_validation_signals
+)
 
 from technicals import (
     add_indicators,
@@ -185,7 +232,9 @@ def format_report_value(
 
 
 def write_trade_report(
-    final_candidates
+    final_candidates,
+    integrity_summary=None,
+    lifecycle_updates=None
 ):
     """
     Create a clean human-readable report
@@ -228,9 +277,257 @@ def write_trade_report(
             f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         )
 
+        report_final_candidates = [
+            stock for stock in final_candidates
+            if stock.get("candidate_bucket") == "FINAL_OPTIONS"
+        ]
+        report_deferred_candidates = [
+            stock for stock in final_candidates
+            if stock.get("candidate_bucket") != "FINAL_OPTIONS"
+        ]
+
         report.write(
-            f"Qualified Trades: "
-            f"{len(final_candidates)}\n"
+            f"Evaluated Setups: {len(final_candidates)}\n"
+        )
+        report.write(
+            "Final Option Candidates: "
+            f"{len(report_final_candidates)}\n"
+        )
+        report.write(
+            "Deferred / Excluded Setups: "
+            f"{len(report_deferred_candidates)}\n"
+        )
+
+        report.write(
+            "=" * 88
+            + "\n\n"
+        )
+
+        report.write("PRIOR ENTRY PLAN LIFECYCLE\n")
+        report.write("-" * 40 + "\n")
+
+        if lifecycle_updates:
+            for update in lifecycle_updates:
+                report.write(
+                    f"{update.get('ticker')} | "
+                    f"Plan {update.get('plan_id')} | "
+                    f"Generated {update.get('generated_session')} | "
+                    f"Status {update.get('status')} | "
+                    f"Entry {update.get('entry_date') or 'NOT_REACHED'} | "
+                    f"Event {update.get('event_date') or 'NONE'}\n"
+                )
+        else:
+            report.write("No prior plan status changes.\n")
+
+        report.write("\n" + "=" * 88 + "\n\n")
+
+        integrity_summary = (
+            integrity_summary
+            or {}
+        )
+
+        candidate_counts = (
+            integrity_summary.get(
+                "candidate_counts",
+                {}
+            )
+        )
+
+        daily_counts = (
+            integrity_summary.get(
+                "daily_counts",
+                {}
+            )
+        )
+
+        report.write(
+            "DATA INTEGRITY SUMMARY\n"
+        )
+
+        report.write(
+            "-" * 40
+            + "\n"
+        )
+
+        report.write(
+            "Overall: "
+            f"{integrity_summary.get('status', 'UNKNOWN')} | "
+            "Ruleset: v"
+            f"{integrity_summary.get('ruleset_version', 'N/A')}\n"
+        )
+
+        report.write(
+            "Scan As Of: "
+            f"{integrity_summary.get('scan_as_of_utc', 'N/A')}\n"
+        )
+
+        report.write(
+            "Stale Data Used In Scoring: "
+            f"{'YES' if integrity_summary.get('stale_data_used') else 'NO'}\n"
+        )
+
+        report.write(
+            "Evaluated Setups: "
+            f"PASS {candidate_counts.get('PASS', 0)} | "
+            "DEGRADED "
+            f"{candidate_counts.get('DEGRADED', 0)} | "
+            f"FAIL {candidate_counts.get('FAIL', 0)}\n"
+        )
+
+        report.write(
+            "Daily Coverage: "
+            f"Aligned {daily_counts.get('ALIGNED', 0)}/"
+            f"{daily_counts.get('TOTAL', 0)} | "
+            f"Rejected {daily_counts.get('REJECTED', 0)} | "
+            "Unavailable "
+            f"{daily_counts.get('UNAVAILABLE', 0)} | "
+            f"Errors {daily_counts.get('ERROR', 0)}\n"
+        )
+
+        news_counts = integrity_summary.get(
+            "news_counts",
+            {}
+        )
+
+        report.write(
+            "News Articles: "
+            f"Retrieved {news_counts.get('RETRIEVED', 0)} | "
+            f"Accepted {news_counts.get('ACCEPTED', 0)} | "
+            f"Missing {news_counts.get('MISSING', 0)} | "
+            f"Malformed {news_counts.get('MALFORMED', 0)} | "
+            f"Future {news_counts.get('FUTURE', 0)} | "
+            f"Stale {news_counts.get('STALE', 0)}\n"
+        )
+
+        quote_counts = integrity_summary.get(
+            "option_quote_counts",
+            {}
+        )
+
+        report.write(
+            "Option Quotes: "
+            f"Fresh {quote_counts.get('FRESH', 0)} | "
+            f"Stale {quote_counts.get('STALE', 0)} | "
+            f"Missing {quote_counts.get('MISSING', 0)} | "
+            f"Malformed {quote_counts.get('MALFORMED', 0)} | "
+            f"Future {quote_counts.get('FUTURE', 0)} | "
+            "Session Mismatch "
+            f"{quote_counts.get('SESSION_MISMATCH', 0)}\n"
+        )
+
+        open_interest_counts = integrity_summary.get(
+            "open_interest_counts",
+            {}
+        )
+
+        report.write(
+            "Open Interest: "
+            f"Fresh {open_interest_counts.get('FRESH', 0)} | "
+            f"Stale {open_interest_counts.get('STALE', 0)} | "
+            f"Missing {open_interest_counts.get('MISSING', 0)} | "
+            f"Malformed {open_interest_counts.get('MALFORMED', 0)} | "
+            f"Future {open_interest_counts.get('FUTURE', 0)} | "
+            "Below Minimum "
+            f"{open_interest_counts.get('BELOW_MINIMUM', 0)}\n"
+        )
+
+        oi_date_counts = integrity_summary.get(
+            "open_interest_date_counts",
+            {}
+        )
+        oi_age_counts = integrity_summary.get(
+            "open_interest_age_session_counts",
+            {}
+        )
+
+        report.write(
+            "Open Interest Dates: "
+            + (
+                ", ".join(
+                    f"{value}={count}"
+                    for value, count in sorted(oi_date_counts.items())
+                )
+                or "NONE"
+            )
+            + "\n"
+        )
+        report.write(
+            "Open Interest Age (Sessions): "
+            + (
+                ", ".join(
+                    f"{value}={count}"
+                    for value, count in sorted(oi_age_counts.items())
+                )
+                or "NONE"
+            )
+            + "\n"
+        )
+
+        option_volume_counts = integrity_summary.get(
+            "daily_option_volume_counts",
+            {}
+        )
+
+        report.write(
+            "Daily Option Volume: "
+            f"Fresh {option_volume_counts.get('FRESH', 0)} | "
+            "Unavailable "
+            f"{option_volume_counts.get('UNAVAILABLE', 0)} | "
+            f"Stale {option_volume_counts.get('STALE', 0)} | "
+            f"Malformed {option_volume_counts.get('MALFORMED', 0)} | "
+            f"Future {option_volume_counts.get('FUTURE', 0)}\n"
+        )
+
+        earnings_counts = integrity_summary.get(
+            "earnings_counts",
+            {}
+        )
+
+        report.write(
+            "Earnings Coverage: "
+            f"Confirmed {earnings_counts.get('CONFIRMED', 0)} | "
+            "Recent Event "
+            f"{earnings_counts.get('RECENT_EVENT_CONFIRMED', 0)} | "
+            "Unconfirmed "
+            f"{earnings_counts.get('DATE_UNCONFIRMED', 0)} | "
+            "Stale Calendar "
+            f"{earnings_counts.get('STALE_CALENDAR', 0)} | "
+            "Unavailable "
+            f"{earnings_counts.get('CALENDAR_UNAVAILABLE', 0)} | "
+            f"Other {earnings_counts.get('OTHER', 0)}\n"
+        )
+
+        for component_name, counts in (
+            integrity_summary.get(
+                "component_counts",
+                {}
+            ).items()
+        ):
+            report.write(
+                f"{component_name.title()}: "
+                f"PASS {counts.get('PASS', 0)} | "
+                "DEGRADED "
+                f"{counts.get('DEGRADED', 0)} | "
+                f"FAIL {counts.get('FAIL', 0)}\n"
+            )
+
+        summary_reasons = (
+            integrity_summary.get(
+                "reason_codes",
+                []
+            )
+        )
+
+        report.write(
+            "Reasons: "
+            + (
+                ", ".join(
+                    summary_reasons
+                )
+                if summary_reasons
+                else "NONE"
+            )
+            + "\n\n"
         )
 
         report.write(
@@ -275,6 +572,11 @@ def write_trade_report(
             )
 
             report.write(
+                "Candidate Bucket: "
+                f"{stock.get('candidate_bucket', 'UNCLASSIFIED')}\n"
+            )
+
+            report.write(
                 "-" * 88
                 + "\n"
             )
@@ -298,6 +600,115 @@ def write_trade_report(
                 f"Trade Grade: "
                 f"{stock.get('trade_grade', 'N/A')}\n"
             )
+
+            actionability = stock.get(
+                "actionability",
+                {}
+            ) or {}
+
+            report.write(
+                "Actionability: "
+                f"{actionability.get('status', 'UNKNOWN')} | "
+                f"{actionability.get('reason', 'UNAVAILABLE')}\n"
+            )
+
+            report.write(
+                "Next Step: "
+                f"{actionability.get('next_step', 'Run a fresh scan.')}\n"
+            )
+
+            action_warnings = actionability.get(
+                "warnings",
+                []
+            )
+
+            report.write(
+                "Action Warnings: "
+                + (
+                    ", ".join(action_warnings)
+                    if action_warnings
+                    else "NONE"
+                )
+                + "\n"
+            )
+
+            report.write("\n")
+
+
+            # ==================================
+            # DATA INTEGRITY
+            # ==================================
+
+            candidate_integrity = stock.get(
+                "data_integrity",
+                {}
+            ) or {}
+
+            report.write(
+                "DATA INTEGRITY\n"
+            )
+
+            report.write(
+                "-" * 40
+                + "\n"
+            )
+
+            report.write(
+                "Overall: "
+                f"{candidate_integrity.get('status', 'UNKNOWN')} | "
+                "Stale Data Used: "
+                f"{'YES' if candidate_integrity.get('stale_data_used') else 'NO'}\n"
+            )
+
+            candidate_reasons = (
+                candidate_integrity.get(
+                    "reason_codes",
+                    []
+                )
+            )
+
+            report.write(
+                "Reasons: "
+                + (
+                    ", ".join(
+                        candidate_reasons
+                    )
+                    if candidate_reasons
+                    else "NONE"
+                )
+                + "\n"
+            )
+
+            for component_name, component in (
+                candidate_integrity.get(
+                    "components",
+                    {}
+                ).items()
+            ):
+                report.write(
+                    f"{component_name.title()}: "
+                    f"{component.get('status', 'UNKNOWN')} | "
+                    "Reason "
+                    f"{component.get('reason_code') or 'NONE'} | "
+                    "Used In Scoring "
+                    f"{'YES' if component.get('used_in_scoring') else 'NO'}\n"
+                )
+
+            candidate_warnings = (
+                candidate_integrity.get(
+                    "warning_codes",
+                    []
+                )
+            )
+
+            if candidate_warnings:
+                report.write(
+                    "Warnings: "
+                    + ", ".join(
+                        candidate_warnings
+                    )
+                    + "\n"
+                )
 
             report.write("\n")
 
@@ -326,6 +737,13 @@ def write_trade_report(
             )
 
             report.write(
+                "Catalyst Analysis Status: "
+                f"{catalyst.get('analysis_status', 'AVAILABLE')} | "
+                "Cache Hit "
+                f"{'YES' if catalyst.get('cache_hit') else 'NO'}\n"
+            )
+
+            report.write(
                 f"Catalyst Direction: "
                 f"{catalyst.get('catalyst_direction', 'N/A')}\n"
             )
@@ -350,8 +768,16 @@ def write_trade_report(
                 f"{volume.get('volume_bias', 'N/A')} | "
                 f"{volume.get('volume_score', 'N/A')}/100 | "
                 f"Confidence "
-                f"{volume.get('confidence', 'N/A')}\n"
+                f"{volume.get('confidence', 'N/A')} | "
+                "Claude Cache Hit "
+                f"{'YES' if volume.get('cache_hit') else 'NO'}\n"
             )
+
+            if stock.get("volume_analysis_skip_reason"):
+                report.write(
+                    "Claude Volume Status: SKIPPED | "
+                    f"{stock.get('volume_analysis_skip_reason')}\n"
+                )
 
             report.write(
                 f"Volume Adjustment: "
@@ -360,7 +786,34 @@ def write_trade_report(
 
             report.write(
                 f"Trade Quality Score: "
-                f"{stock.get('trade_quality', 'N/A')}/100\n"
+                f"{format_report_value(stock.get('trade_quality'), decimals=1)}/100\n"
+            )
+
+            score_diagnostics = stock.get(
+                "score_diagnostics",
+                {}
+            ) or {}
+
+            report.write(
+                "Score Caps: "
+                "Technical "
+                f"{'YES' if score_diagnostics.get('technical_cap_applied') else 'NO'} | "
+                "Catalyst-Adjusted "
+                f"{'YES' if score_diagnostics.get('final_cap_applied') else 'NO'} | "
+                "Trade Quality "
+                f"{'YES' if score_diagnostics.get('trade_quality_cap_applied') else 'NO'}\n"
+            )
+
+            report.write(
+                "Raw Score Path: "
+                "Technical Pre-Structure "
+                f"{score_diagnostics.get('technical_raw_before_structure', 'N/A')} | "
+                "Technical Pre-Final-Bounds "
+                f"{score_diagnostics.get('technical_before_final_bounds', 'N/A')} | "
+                "Catalyst-Adjusted "
+                f"{score_diagnostics.get('catalyst_adjusted_raw', 'N/A')} | "
+                "Trade Quality "
+                f"{format_report_value(score_diagnostics.get('trade_quality_raw'))}\n"
             )
 
             report.write("\n")
@@ -385,8 +838,25 @@ def write_trade_report(
             )
 
             report.write(
-                f"Entry Trigger: "
-                f"${format_report_value(stock.get('entry'))}\n"
+                f"Entry Method: "
+                f"{stock.get('entry_method', 'N/A')}\n"
+            )
+
+            if stock.get("entry_breakout_level") is not None:
+                report.write(
+                    "Breakout / Breakdown Level: "
+                    f"${format_report_value(stock.get('entry_breakout_level'))}\n"
+                )
+
+            report.write(
+                "Entry Range: "
+                f"${format_report_value(stock.get('entry_range_low'))} - "
+                f"${format_report_value(stock.get('entry_range_high'))}\n"
+            )
+
+            report.write(
+                "Entry Reference (Risk): "
+                f"${format_report_value(stock.get('entry_reference'))}\n"
             )
 
             report.write(
@@ -394,8 +864,46 @@ def write_trade_report(
                 f"{stock.get('entry_status', 'N/A')}\n"
             )
 
+            entry_lifecycle = stock.get(
+                "entry_lifecycle",
+                {}
+            ) or {}
+
             report.write(
-                f"Distance to Trigger: "
+                "Entry Plan Lifecycle: "
+                f"{entry_lifecycle.get('status', 'UNKNOWN')} | "
+                "Generated Session "
+                f"{entry_lifecycle.get('generated_session', 'N/A')} | "
+                "Age "
+                f"{entry_lifecycle.get('age_sessions', 'N/A')} sessions | "
+                "Plan "
+                f"{entry_lifecycle.get('plan_id', 'N/A')}\n"
+            )
+
+            prior_lifecycle = stock.get(
+                "prior_plan_lifecycle",
+                {}
+            ) or {}
+
+            if prior_lifecycle:
+                report.write(
+                    "Prior Plan Lifecycle: "
+                    f"{prior_lifecycle.get('status', 'UNKNOWN')} | "
+                    "Generated "
+                    f"{prior_lifecycle.get('generated_session', 'N/A')} | "
+                    "Entry "
+                    f"{prior_lifecycle.get('entry_date') or 'NOT_REACHED'} | "
+                    "Plan "
+                    f"{prior_lifecycle.get('plan_id', 'N/A')}\n"
+                )
+
+            report.write(
+                "Fresh Entry/Option Recheck Required: "
+                f"{'YES' if entry_lifecycle.get('fresh_rescan_required', True) else 'NO'}\n"
+            )
+
+            report.write(
+                f"Distance to Range: "
                 f"{format_report_value(stock.get('entry_distance_pct'))}%\n"
             )
 
@@ -428,6 +936,115 @@ def write_trade_report(
                 f"Risk Quality: "
                 f"{stock.get('risk_score', 'N/A')}/100\n"
             )
+
+            report.write("\n")
+
+
+            # ==================================
+            # TARGET PATH VALIDATION
+            # ==================================
+
+            target_validation = stock.get(
+                "volume_target_validation",
+                {}
+            ) or {}
+
+            report.write(
+                "VOLUME TARGET VALIDATION\n"
+            )
+
+            report.write(
+                "-" * 40
+                + "\n"
+            )
+
+            report.write(
+                "Overall: "
+                f"{target_validation.get('overall_status', 'INVALID')} | "
+                "Coverage: "
+                f"{target_validation.get('coverage_status', 'INVALID')} | "
+                "Barriers: "
+                f"{target_validation.get('barrier_status', 'UNASSESSED')} | "
+                "Mode: "
+                f"{target_validation.get('mode', 'REPORT_ONLY')}\n"
+            )
+
+            report.write(
+                "Extended History Fetch: "
+                f"{target_validation.get('extension_fetch_status', target_validation.get('extension_status', 'NOT_REQUESTED'))} | "
+                "Sessions Used: "
+                f"{target_validation.get('extension_sessions_used') or 'N/A'} | "
+                "Coverage Gain: "
+                f"{', '.join(target_validation.get('extension_coverage_gain_targets', [])) or 'NONE'} | "
+                "Base Range: "
+                f"${format_report_value(target_validation.get('base_profile_low'))}-"
+                f"${format_report_value(target_validation.get('base_profile_high'))} | "
+                "Validation Range: "
+                f"${format_report_value(target_validation.get('profile_low'))}-"
+                f"${format_report_value(target_validation.get('profile_high'))}\n"
+            )
+
+            validation_reason = (
+                target_validation.get("reason")
+            )
+
+            if validation_reason:
+                report.write(
+                    f"Reason: {validation_reason}\n"
+                )
+
+            for target_name in (
+                "TARGET_1",
+                "TARGET_2"
+            ):
+                target_result = (
+                    target_validation.get(
+                        "targets",
+                        {}
+                    ).get(
+                        target_name
+                    )
+                )
+
+                if not target_result:
+                    report.write(
+                        f"{target_name}: N/A\n"
+                    )
+                    continue
+
+                report.write(
+                    f"{target_name}: "
+                    f"{target_result.get('status', 'INVALID')} | "
+                    "Coverage Status "
+                    f"{target_result.get('coverage_status', 'INVALID')} | "
+                    "Barrier Status "
+                    f"{target_result.get('barrier_status', 'UNASSESSED')} | "
+                    "Coverage Base/Final "
+                    f"{target_result.get('base_coverage_pct', 0)}%/"
+                    f"{target_result.get('coverage_pct', 0)}% | "
+                    "Source "
+                    f"{target_result.get('coverage_source', 'NONE')} | "
+                    "Extension "
+                    f"{target_result.get('extension_status', 'NOT_REQUIRED')} | "
+                    "Barriers "
+                    f"{target_result.get('barrier_count', 0)} | "
+                    "Reason "
+                    f"{target_result.get('reason', 'N/A')}\n"
+                )
+
+                for barrier_number, barrier in enumerate(
+                    target_result.get("barriers", []),
+                    start=1
+                ):
+                    report.write(
+                        f"   Barrier {barrier_number}: "
+                        f"${format_report_value(barrier.get('low'))} - "
+                        f"${format_report_value(barrier.get('high'))} | "
+                        f"{barrier.get('strength', 'N/A')} | "
+                        f"Source {barrier.get('profile_source', 'N/A')} | "
+                        f"TF {', '.join(barrier.get('timeframes', [])) or 'N/A'} | "
+                        f"Types {', '.join(barrier.get('level_types', [])) or 'N/A'}\n"
+                    )
 
             report.write("\n")
 
@@ -504,9 +1121,42 @@ def write_trade_report(
 
             if earnings_date is None:
 
+                earnings_data_status = stock.get(
+                    "earnings_data_status",
+                    "UNKNOWN"
+                )
+
+                if (
+                        earnings_data_status
+                        == "DATE_UNCONFIRMED"
+                ):
+                    earnings_date_text = (
+                        "Unconfirmed in current "
+                        "3-month calendar"
+                    )
+
+                elif (
+                        earnings_data_status
+                        == "CALENDAR_UNAVAILABLE"
+                ):
+                    earnings_date_text = (
+                        "Calendar unavailable"
+                    )
+
+                elif (
+                        earnings_data_status
+                        == "STALE_CALENDAR"
+                ):
+                    earnings_date_text = (
+                        "Calendar stale; date unavailable"
+                    )
+
+                else:
+                    earnings_date_text = "Unknown"
+
                 report.write(
                     "Earnings Date: "
-                    "No scheduled date found\n"
+                    f"{earnings_date_text}\n"
                 )
 
             else:
@@ -516,9 +1166,20 @@ def write_trade_report(
                     f"{earnings_date}\n"
                 )
 
+                earnings_day_label = (
+                    "Days Since Earnings"
+                    if stock.get("earnings_risk") == "POST_EVENT"
+                    else "Days Until Earnings"
+                )
+                earnings_day_value = stock.get(
+                    "days_until_earnings"
+                )
+                if stock.get("earnings_risk") == "POST_EVENT":
+                    earnings_day_value = abs(earnings_day_value or 0)
+
                 report.write(
-                    f"Days Until Earnings: "
-                    f"{stock.get('days_until_earnings', 'N/A')}\n"
+                    f"{earnings_day_label}: "
+                    f"{earnings_day_value}\n"
                 )
 
 
@@ -530,6 +1191,75 @@ def write_trade_report(
             report.write(
                 f"Earnings Penalty: "
                 f"-{stock.get('earnings_penalty', 0)}\n"
+            )
+
+            report.write(
+                "Earnings Data: "
+                f"{stock.get('earnings_data_status', 'UNKNOWN')} | "
+                "Calendar: "
+                f"{stock.get('earnings_calendar_status', 'UNKNOWN')}\n"
+            )
+
+            calendar_fetched_at = (
+                stock.get(
+                    "earnings_calendar_fetched_at"
+                )
+                or "N/A"
+            )
+
+            calendar_age = stock.get(
+                "earnings_calendar_age_minutes"
+            )
+
+            calendar_age_text = (
+                calendar_age
+                if calendar_age is not None
+                else "N/A"
+            )
+
+            earnings_source = (
+                stock.get(
+                    "earnings_source"
+                )
+                or "N/A"
+            )
+
+            report.write(
+                "Calendar Fetched: "
+                f"{calendar_fetched_at} | "
+                "Age: "
+                f"{calendar_age_text}m | "
+                "Source: "
+                f"{earnings_source}\n"
+            )
+
+            report.write(
+                "Calendar Context: "
+                "As Of "
+                f"{stock.get('earnings_scan_as_of_utc') or 'N/A'} | "
+                "Market Date "
+                f"{stock.get('earnings_market_date') or 'N/A'} | "
+                "Window "
+                f"{stock.get('earnings_cache_window') or 'N/A'} | "
+                "Session Close "
+                f"{stock.get('earnings_market_session_close') or 'N/A'} | "
+                "Rejection "
+                f"{stock.get('earnings_cache_rejection_reason') or 'NONE'} | "
+                "Refresh "
+                f"{stock.get('earnings_calendar_refresh_reason') or 'NONE'}\n"
+            )
+
+            report.write(
+                "Calendar Continuity: "
+                f"{stock.get('earnings_event_continuity_status') or 'UNKNOWN'} | "
+                "Timing "
+                f"{stock.get('earnings_event_timing') or 'UNKNOWN'} | "
+                "Prior Confirmed "
+                f"{stock.get('earnings_prior_confirmed_date') or 'NONE'} | "
+                "Previous Date "
+                f"{stock.get('earnings_previous_date') or 'NONE'} | "
+                "Date Changed "
+                f"{'YES' if stock.get('earnings_date_changed') else 'NO'}\n"
             )
 
             report.write("\n")
@@ -546,6 +1276,145 @@ def write_trade_report(
             report.write(
                 "-" * 40
                 + "\n"
+            )
+
+            daily_integrity = stock.get(
+                "daily_integrity",
+                {}
+            ) or {}
+
+            report.write(
+                "Daily Session Alignment: "
+                f"{daily_integrity.get('status', 'UNKNOWN')} | "
+                f"{daily_integrity.get('aligned_session_count', 0)}/"
+                f"{daily_integrity.get('expected_session_count', 0)} | "
+                "From "
+                f"{daily_integrity.get('first_validated_session', 'N/A')} | "
+                "Through "
+                f"{daily_integrity.get('actual_session', 'N/A')}\n"
+            )
+
+            rs_alignment = stock.get(
+                "relative_strength_alignment",
+                {}
+            ) or {}
+
+            report.write(
+                "Relative-Strength Sessions: "
+                f"{rs_alignment.get('status', 'UNKNOWN')} | "
+                f"{rs_alignment.get('aligned_session_count', 0)} aligned | "
+                f"{rs_alignment.get('first_aligned_session', 'N/A')} to "
+                f"{rs_alignment.get('last_aligned_session', 'N/A')}\n"
+            )
+
+            option_freshness = stock.get(
+                "option_freshness",
+                {}
+            ) or {}
+
+            freshness_counts = (
+                option_freshness.get(
+                    "counts",
+                    {}
+                )
+                or {}
+            )
+
+            report.write(
+                "Option Data: "
+                f"{option_freshness.get('status', 'UNKNOWN')} | "
+                "Source: "
+                f"{option_freshness.get('source', 'N/A')} | "
+                "Reason: "
+                f"{option_freshness.get('reason') or 'NONE'}\n"
+            )
+
+            report.write(
+                "Quote Session: "
+                f"{option_freshness.get('expected_session', 'N/A')} | "
+                "Official Close: "
+                f"{option_freshness.get('market_session_close', 'N/A')} | "
+                "Chain Latest: "
+                f"{option_freshness.get('chain_latest_timestamp', 'N/A')} | "
+                "Close Lag: "
+                f"{option_freshness.get('chain_close_lag_minutes', 'N/A')}m\n"
+            )
+
+            report.write(
+                "Quote Counts: "
+                f"Fresh {freshness_counts.get('FRESH', 0)} | "
+                f"Stale {freshness_counts.get('STALE', 0)} | "
+                f"Missing {freshness_counts.get('MISSING', 0)} | "
+                f"Malformed {freshness_counts.get('MALFORMED', 0)} | "
+                f"Future {freshness_counts.get('FUTURE', 0)} | "
+                "Session Mismatch "
+                f"{freshness_counts.get('SESSION_MISMATCH', 0)}\n\n"
+            )
+
+            liquidity = option_freshness.get(
+                "liquidity",
+                {}
+            ) or {}
+            oi_counts = liquidity.get(
+                "open_interest_counts",
+                {}
+            ) or {}
+            daily_volume_counts = liquidity.get(
+                "daily_volume_counts",
+                {}
+            ) or {}
+
+            report.write(
+                "Liquidity Integrity: "
+                f"{liquidity.get('status', 'UNKNOWN')} | "
+                "Minimum OI "
+                f"{liquidity.get('minimum_open_interest', 'N/A')} | "
+                "Accepted OI Sessions "
+                f"{', '.join(liquidity.get('acceptable_open_interest_sessions', [])) or 'N/A'}\n"
+            )
+
+            report.write(
+                "Liquidity Counts: "
+                f"OI Fresh {oi_counts.get('FRESH', 0)} | "
+                f"OI Stale {oi_counts.get('STALE', 0)} | "
+                f"OI Missing {oi_counts.get('MISSING', 0)} | "
+                "OI Below Minimum "
+                f"{oi_counts.get('BELOW_MINIMUM', 0)} | "
+                "Daily Volume Fresh "
+                f"{daily_volume_counts.get('FRESH', 0)} | "
+                "Unavailable "
+                f"{daily_volume_counts.get('UNAVAILABLE', 0)}\n"
+            )
+
+            oi_date_counts = liquidity.get(
+                "open_interest_date_counts",
+                {}
+            ) or {}
+            oi_age_counts = liquidity.get(
+                "open_interest_age_session_counts",
+                {}
+            ) or {}
+
+            report.write(
+                "OI Provenance: Dates "
+                + (
+                    ", ".join(
+                        f"{value}={count}"
+                        for value, count in sorted(oi_date_counts.items())
+                    )
+                    or "NONE"
+                )
+                + " | Ages "
+                + (
+                    ", ".join(
+                        f"{value} sessions={count}"
+                        for value, count in sorted(oi_age_counts.items())
+                    )
+                    or "NONE"
+                )
+                + " | State "
+                + str(liquidity.get("freshness_state", "UNKNOWN"))
+                + "\n\n"
             )
 
 
@@ -607,6 +1476,9 @@ def write_trade_report(
                     report.write(
                         f"   OI: "
                         f"{oi_text} | "
+                        "OI Date/Freshness: "
+                        f"{option.get('open_interest_date', 'N/A')}/"
+                        f"{option.get('open_interest_freshness_status', 'N/A')} | "
                         f"Spread: "
                         f"{format_report_value(option.get('spread_percent'))}% | "
                         f"Bid/Ask: "
@@ -617,8 +1489,33 @@ def write_trade_report(
                     report.write(
                         f"   Option Score: "
                         f"{option.get('option_score', 'N/A')}/100 | "
+                        "Basis: "
+                        f"{'+'.join(option.get('score_components_used', [])) or 'N/A'} | "
+                        "Normalized: "
+                        f"{'YES' if option.get('option_score_normalized') else 'NO'} | "
                         f"Earnings: "
                         f"{option.get('earnings_status', 'N/A')}\n"
+                    )
+
+                    report.write(
+                        "   Daily Option Volume: "
+                        f"{option.get('volume', 'N/A')} | "
+                        f"Date {option.get('volume_date', 'N/A')} | "
+                        "Freshness "
+                        f"{option.get('daily_volume_freshness_status', 'N/A')} | "
+                        "Used In Score "
+                        f"{'YES' if option.get('daily_volume_used_in_score') else 'NO'}\n"
+                    )
+
+                    report.write(
+                        "   Indicative Quote: "
+                        f"{option.get('quote_timestamp', 'N/A')} | "
+                        "Freshness: "
+                        f"{option.get('quote_freshness_status', 'N/A')} | "
+                        "Close Lag: "
+                        f"{option.get('quote_close_lag_minutes', 'N/A')}m | "
+                        "Chain Lag: "
+                        f"{option.get('quote_lag_minutes', 'N/A')}m\n"
                     )
 
                     report.write("\n")
@@ -776,33 +1673,6 @@ def write_trade_report(
 
                 write_report_wrapped(
                     report,
-                    "Stop",
-                    volume.get(
-                        "stop_assessment",
-                        "N/A"
-                    )
-                )
-
-                write_report_wrapped(
-                    report,
-                    "Targets",
-                    volume.get(
-                        "target_assessment",
-                        "N/A"
-                    )
-                )
-
-                write_report_wrapped(
-                    report,
-                    "Expected Price Path",
-                    volume.get(
-                        "price_path",
-                        "N/A"
-                    )
-                )
-
-                write_report_wrapped(
-                    report,
                     "Main Volume Risk",
                     volume.get(
                         "main_volume_risk",
@@ -863,7 +1733,9 @@ def get_latest_market_session(df):
 def validate_news_timestamps(
     ticker,
     news_items,
-    lookback_days
+    lookback_days,
+    now_utc=None,
+    include_diagnostics=False
 ):
     """
     Remove news articles with missing,
@@ -871,10 +1743,31 @@ def validate_news_timestamps(
     """
 
     valid_articles = []
+    accepted_times = []
 
-    now_utc = datetime.now(
-        timezone.utc
-    )
+    if now_utc is None:
+        now_utc = datetime.now(
+            timezone.utc
+        )
+
+    elif now_utc.tzinfo is None:
+        raise ValueError(
+            "now_utc must be timezone-aware"
+        )
+
+    else:
+        now_utc = now_utc.astimezone(
+            timezone.utc
+        )
+
+    counts = {
+        "RETRIEVED": len(news_items),
+        "ACCEPTED": 0,
+        "MISSING": 0,
+        "MALFORMED": 0,
+        "FUTURE": 0,
+        "STALE": 0
+    }
 
     oldest_allowed = (
         now_utc
@@ -892,6 +1785,8 @@ def validate_news_timestamps(
 
 
         if not published_value:
+
+            counts["MISSING"] += 1
 
             print(
                 f"{ticker}: DATA WARNING - "
@@ -940,6 +1835,8 @@ def validate_news_timestamps(
             ValueError
         ):
 
+            counts["MALFORMED"] += 1
+
             print(
                 f"{ticker}: DATA WARNING - "
                 f"Invalid news timestamp | "
@@ -960,6 +1857,8 @@ def validate_news_timestamps(
             )
         ):
 
+            counts["FUTURE"] += 1
+
             print(
                 f"{ticker}: DATA WARNING - "
                 f"Future-dated news article | "
@@ -975,6 +1874,8 @@ def validate_news_timestamps(
 
         if published_time < oldest_allowed:
 
+            counts["STALE"] += 1
+
             print(
                 f"{ticker}: DATA WARNING - "
                 f"Stale news article | "
@@ -988,8 +1889,62 @@ def validate_news_timestamps(
             article
         )
 
+        accepted_times.append(
+            published_time
+        )
 
-    return valid_articles
+        counts["ACCEPTED"] += 1
+
+    if not include_diagnostics:
+        return valid_articles
+
+    if valid_articles:
+        status = "FRESH"
+        reason = None
+
+    else:
+        status = "NO_VALID_ARTICLES"
+        reason = "NO_VALID_NEWS_ARTICLES"
+
+    if accepted_times:
+        oldest_accepted = min(
+            accepted_times
+        ).isoformat().replace(
+            "+00:00",
+            "Z"
+        )
+
+        newest_accepted = max(
+            accepted_times
+        ).isoformat().replace(
+            "+00:00",
+            "Z"
+        )
+
+    else:
+        oldest_accepted = None
+        newest_accepted = None
+
+    return {
+        "articles": valid_articles,
+        "integrity": {
+            "status": status,
+            "reason": reason,
+            "source": "MASSIVE",
+            "as_of_utc": (
+                now_utc.isoformat().replace(
+                    "+00:00",
+                    "Z"
+                )
+            ),
+            "lookback_days": lookback_days,
+            "oldest_accepted_utc":
+                oldest_accepted,
+            "newest_accepted_utc":
+                newest_accepted,
+            "counts": counts
+        }
+    }
 
 def calculate_realized_volatility(df):
     """
@@ -1251,6 +2206,17 @@ def calculate_trade_quality(stock):
     Returns a final trade-quality score.
     """
 
+    def event_status_for(earnings_risk):
+        return {
+            "EXTREME": "AVOID - EARNINGS IMMINENT",
+            "POST_EVENT": "AVOID - POST-EARNINGS COOLDOWN",
+            "HIGH": "HIGH EARNINGS RISK",
+            "MODERATE": "EARNINGS CAUTION",
+            "LOW": "EARNINGS ON HORIZON",
+            "CLEAR": "CLEAR",
+            "NOT SCHEDULED": "NO SCHEDULED EARNINGS FOUND"
+        }.get(earnings_risk, "EARNINGS UNKNOWN")
+
     stock_score = stock.get(
         "final_score",
         0
@@ -1277,7 +2243,7 @@ def calculate_trade_quality(stock):
 
     else:
 
-        option_score = 0
+        option_score = None
 
 
     # ==========================================
@@ -1331,6 +2297,36 @@ def calculate_trade_quality(stock):
         0
     )
 
+    earnings_risk = stock.get(
+        "earnings_risk",
+        "UNKNOWN"
+    )
+
+    event_status = event_status_for(
+        earnings_risk
+    )
+
+    if option_score is None:
+        stock["volume_adjustment"] = 0
+        return {
+            "trade_quality": None,
+            "raw_trade_quality": None,
+            "score_cap_applied": False,
+            "score_components": {
+                "stock_setup_weighted":
+                    round(stock_score * 0.60, 2),
+                "option_quality_weighted": None,
+                "risk_quality_weighted":
+                    round(risk_score * 0.15, 2),
+                "earnings_penalty": earnings_penalty,
+                "volume_adjustment": None
+            },
+            "risk_score": risk_score,
+            "option_score": None,
+            "trade_grade": "N/A",
+            "event_status": event_status
+        }
+
     trade_quality = (
             (stock_score * 0.60)
             + (option_score * 0.25)
@@ -1356,6 +2352,8 @@ def calculate_trade_quality(stock):
         "volume_adjustment"
     ] = volume_adjustment
 
+    raw_trade_quality = trade_quality
+
     trade_quality = round(
         max(
             0,
@@ -1367,61 +2365,6 @@ def calculate_trade_quality(stock):
         1
     )
 
-    earnings_risk = stock.get(
-        "earnings_risk",
-        "UNKNOWN"
-    )
-
-    if earnings_risk == "EXTREME":
-
-        event_status = (
-            "AVOID - EARNINGS IMMINENT"
-        )
-
-    elif earnings_risk == "HIGH":
-
-        event_status = (
-            "HIGH EARNINGS RISK"
-        )
-
-    elif earnings_risk == "MODERATE":
-
-        event_status = (
-            "EARNINGS CAUTION"
-        )
-
-    elif earnings_risk == "LOW":
-
-        event_status = (
-            "EARNINGS ON HORIZON"
-        )
-
-
-    elif earnings_risk == "CLEAR":
-
-        event_status = (
-
-            "CLEAR"
-
-        )
-
-
-    elif earnings_risk == "NOT SCHEDULED":
-
-        event_status = (
-
-            "NO SCHEDULED EARNINGS FOUND"
-
-        )
-
-
-    else:
-
-        event_status = (
-
-            "EARNINGS UNKNOWN"
-
-        )
     # ==========================================
     # QUALITY GRADE
     # ==========================================
@@ -1451,6 +2394,27 @@ def calculate_trade_quality(stock):
         "trade_quality":
             trade_quality,
 
+        "raw_trade_quality":
+            round(raw_trade_quality, 2),
+
+        "score_cap_applied": (
+            raw_trade_quality < 0
+            or raw_trade_quality > 100
+        ),
+
+        "score_components": {
+            "stock_setup_weighted":
+                round(stock_score * 0.60, 2),
+            "option_quality_weighted":
+                round(option_score * 0.25, 2),
+            "risk_quality_weighted":
+                round(risk_score * 0.15, 2),
+            "earnings_penalty":
+                earnings_penalty,
+            "volume_adjustment":
+                volume_adjustment
+        },
+
         "risk_score":
             risk_score,
 
@@ -1466,116 +2430,13 @@ def calculate_trade_quality(stock):
 
 def calculate_entry_status(stock):
     """
-    Determine how far the stock is from
-    its entry trigger.
+    Determine where price is relative to the
+    validated support or rejection entry range.
     """
 
-    price = stock.get(
-        "price"
+    return calculate_entry_range_status(
+        stock
     )
-
-    entry = stock.get(
-        "entry"
-    )
-
-    trend = stock.get(
-        "trend"
-    )
-
-
-    if (
-        price is None
-        or entry is None
-    ):
-
-        return {
-            "entry_distance_pct": None,
-            "entry_status": "UNKNOWN"
-        }
-
-
-    # ==========================================
-    # BULLISH
-    # ==========================================
-
-    if trend == "BULLISH":
-
-        distance_pct = (
-            (entry - price)
-            / price
-        ) * 100
-
-        if price >= entry:
-
-            status = "TRIGGERED"
-
-        elif distance_pct <= 1:
-
-            status = "VERY CLOSE"
-
-        elif distance_pct <= 2:
-
-            status = "NEAR TRIGGER"
-
-        elif distance_pct <= 4:
-
-            status = "WATCH"
-
-        else:
-
-            status = "WAITING"
-
-
-    # ==========================================
-    # BEARISH
-    # ==========================================
-
-    elif trend == "BEARISH":
-
-        distance_pct = (
-            (price - entry)
-            / price
-        ) * 100
-
-        if price <= entry:
-
-            status = "TRIGGERED"
-
-        elif distance_pct <= 1:
-
-            status = "VERY CLOSE"
-
-        elif distance_pct <= 2:
-
-            status = "NEAR TRIGGER"
-
-        elif distance_pct <= 4:
-
-            status = "WATCH"
-
-        else:
-
-            status = "WAITING"
-
-
-    else:
-
-        return {
-            "entry_distance_pct": None,
-            "entry_status": "UNKNOWN"
-        }
-
-
-    return {
-        "entry_distance_pct":
-            round(
-                max(distance_pct, 0),
-                2
-            ),
-
-        "entry_status":
-            status
-    }
 
 def annotate_option_earnings_status(
     stock
@@ -1596,6 +2457,16 @@ def annotate_option_earnings_status(
         )
     )
 
+    if stock.get("earnings_risk") == "POST_EVENT":
+        for option in options:
+            option["crosses_earnings"] = False
+            option["earnings_status"] = (
+                "POST-EARNINGS COOLDOWN"
+            )
+            option["days_after_earnings"] = None
+
+        return options
+
 
     # ==========================================
     # NO EARNINGS IN OUR WINDOW
@@ -1603,17 +2474,49 @@ def annotate_option_earnings_status(
 
     if not earnings_date_string:
 
+        earnings_data_status = stock.get(
+            "earnings_data_status",
+            "UNKNOWN"
+        )
+
+        if (
+                earnings_data_status
+                == "DATE_UNCONFIRMED"
+        ):
+            option_earnings_status = (
+                "EARNINGS DATE UNCONFIRMED"
+            )
+
+        elif (
+                earnings_data_status
+                == "CALENDAR_UNAVAILABLE"
+        ):
+            option_earnings_status = (
+                "EARNINGS CALENDAR UNAVAILABLE"
+            )
+
+        elif (
+                earnings_data_status
+                == "STALE_CALENDAR"
+        ):
+            option_earnings_status = (
+                "EARNINGS CALENDAR STALE"
+            )
+
+        else:
+            option_earnings_status = (
+                "EARNINGS STATUS UNKNOWN"
+            )
+
         for option in options:
 
             option[
                 "crosses_earnings"
-            ] = False
+            ] = None
 
             option[
                 "earnings_status"
-            ] = (
-                "NO SCHEDULED EARNINGS FOUND"
-            )
+            ] = option_earnings_status
 
             option[
                 "days_after_earnings"
@@ -1721,6 +2624,8 @@ def annotate_option_earnings_status(
 bullish_stocks = []
 bearish_stocks = []
 neutral_stocks = []
+daily_integrity_records = {}
+daily_bars_by_ticker = {}
 
 print("Loading SPY benchmark data...")
 
@@ -1776,6 +2681,18 @@ for ticker in TICKERS:
         df = get_daily_bars(ticker)
 
         if df is None:
+            daily_integrity_records[
+                ticker
+            ] = {
+                "ticker": ticker,
+                "status": "UNAVAILABLE",
+                "reason": "DAILY_DATA_UNAVAILABLE",
+                "source": "ALPACA",
+                "expected_session":
+                    spy_session_date,
+                "actual_session": None
+            }
+
             print(
                 f"{ticker}: "
                 f"No market data returned"
@@ -1795,6 +2712,19 @@ for ticker in TICKERS:
         )
 
         if stock_session_date is None:
+            daily_integrity_records[
+                ticker
+            ] = {
+                "ticker": ticker,
+                "status": "INVALID",
+                "reason":
+                    "DAILY_SESSION_UNDETERMINED",
+                "source": "ALPACA",
+                "expected_session":
+                    spy_session_date,
+                "actual_session": None
+            }
+
             print(
                 f"{ticker}: DATA WARNING - "
                 f"Could not determine latest "
@@ -1809,15 +2739,31 @@ for ticker in TICKERS:
             print()
             continue
 
-        if (
-                stock_session_date
-                != spy_session_date
-        ):
+        session_alignment = (
+            validate_daily_session_alignment(
+                df,
+                spy_df
+            )
+        )
+
+        daily_integrity_records[ticker] = {
+            "ticker": ticker,
+            "source": "ALPACA",
+            **session_alignment
+        }
+
+        if session_alignment["status"] != "ALIGNED":
+
             print(
                 f"{ticker}: DATA WARNING - "
-                f"Session mismatch | "
-                f"Stock {stock_session_date} | "
-                f"SPY {spy_session_date}"
+                f"{session_alignment['reason']} | "
+                "Aligned "
+                f"{session_alignment['aligned_session_count']}/"
+                f"{session_alignment['expected_session_count']} | "
+                "Missing "
+                f"{', '.join(session_alignment['missing_sessions']) or 'NONE'} | "
+                "Unexpected "
+                f"{', '.join(session_alignment['unexpected_sessions']) or 'NONE'}"
             )
 
             print(
@@ -1839,6 +2785,10 @@ for ticker in TICKERS:
             print(f"{ticker}: Indicator calculation failed")
             print()
             continue
+
+        daily_bars_by_ticker[ticker] = df[
+            ["date", "open", "high", "low", "close"]
+        ].copy()
 
         # Analyze setup
         setup = analyze_setup(df)
@@ -1894,12 +2844,55 @@ for ticker in TICKERS:
             relative_strength["spy_return_20d"]
         )
 
+        setup["relative_strength_alignment"] = {
+            "status": relative_strength.get(
+                "alignment_status"
+            ),
+            "aligned_session_count":
+                relative_strength.get(
+                    "aligned_session_count"
+                ),
+            "first_aligned_session":
+                relative_strength.get(
+                    "first_aligned_session"
+                ),
+            "last_aligned_session":
+                relative_strength.get(
+                    "last_aligned_session"
+                )
+        }
+
         # NOW calculate the score
         ranking = calculate_setup_score(setup)
 
         setup["score"] = ranking["score"]
         setup["grade"] = ranking["grade"]
         setup["reasons"] = ranking["reasons"]
+        setup["technical_score_diagnostics"] = {
+            "raw_score_before_structure":
+                ranking.get(
+                    "raw_score_before_structure"
+                ),
+            "score_before_final_bounds":
+                ranking.get(
+                    "score_before_final_bounds"
+                ),
+            "pre_structure_cap_applied":
+                ranking.get(
+                    "pre_structure_cap_applied",
+                    False
+                ),
+            "final_cap_applied":
+                ranking.get(
+                    "final_cap_applied",
+                    False
+                ),
+            "score_cap_applied":
+                ranking.get(
+                    "score_cap_applied",
+                    False
+                )
+        }
 
         setup["structure"] = structure["structure"]
 
@@ -1938,38 +2931,60 @@ for ticker in TICKERS:
 
         if trade_levels is not None:
 
-            setup["entry"] = (
+            # Keep the original daily-chart levels
+            # as provisional technical references.
+            # Active levels are built from either
+            # an explicit breakout/breakdown setup
+            # or a validated volume support/
+            # rejection range.
+
+            setup["technical_entry"] = (
                 trade_levels["entry"]
             )
 
-            setup["stop"] = (
+            setup["technical_stop"] = (
                 trade_levels["stop"]
             )
 
-            setup["target_1"] = (
+            setup["technical_target_1"] = (
                 trade_levels["target_1"]
             )
 
-            setup["target_2"] = (
+            setup["technical_target_2"] = (
                 trade_levels["target_2"]
             )
 
-            setup["risk_per_share"] = (
+            setup["technical_risk_per_share"] = (
                 trade_levels["risk_per_share"]
             )
 
-            setup["risk_pct"] = (
+            setup["technical_risk_pct"] = (
                 trade_levels["risk_pct"]
             )
 
         else:
 
-            setup["entry"] = None
-            setup["stop"] = None
-            setup["target_1"] = None
-            setup["target_2"] = None
-            setup["risk_per_share"] = None
-            setup["risk_pct"] = None
+            setup["technical_entry"] = None
+            setup["technical_stop"] = None
+            setup["technical_target_1"] = None
+            setup["technical_target_2"] = None
+            setup["technical_risk_per_share"] = None
+            setup["technical_risk_pct"] = None
+
+        setup.update(
+            build_entry_plan(
+                setup,
+                None,
+                missing_volume_reason=
+                    "AWAITING_VOLUME_VALIDATION"
+            )
+        )
+
+        setup["volume_target_validation"] = (
+            build_unavailable_target_validation(
+                "AWAITING_VOLUME_VALIDATION"
+            )
+        )
 
         setup["relative_strength_5d"] = (
             relative_strength["relative_strength_5d"]
@@ -2014,6 +3029,12 @@ for ticker in TICKERS:
             "ticker": ticker,
             "market_session_date":
                 stock_session_date,
+            "daily_integrity":
+                dict(
+                    daily_integrity_records[
+                        ticker
+                    ]
+                ),
             **setup
         }
 
@@ -2030,6 +3051,20 @@ for ticker in TICKERS:
 
     except Exception as e:
 
+        if ticker not in daily_integrity_records:
+            daily_integrity_records[
+                ticker
+            ] = {
+                "ticker": ticker,
+                "status": "ERROR",
+                "reason":
+                    "DAILY_PIPELINE_ERROR",
+                "source": "ALPACA",
+                "expected_session":
+                    spy_session_date,
+                "actual_session": None
+            }
+
         print(
             f"{ticker}: ERROR - {e}"
         )
@@ -2039,6 +3074,31 @@ for ticker in TICKERS:
 # ==========================================
 # BUILD LIST OF TECHNICAL CANDIDATES
 # ==========================================
+
+plan_reconciliation = reconcile_saved_signals(
+    daily_bars_by_ticker,
+    current_session=spy_session_date
+)
+
+print()
+print("=" * 60)
+print("PRIOR ENTRY PLAN LIFECYCLE")
+print("=" * 60)
+
+plan_updates = plan_reconciliation.get("updates", [])
+
+if plan_updates:
+    for update in plan_updates:
+        print(
+            f"{update['ticker']} | "
+            f"Plan {update['plan_id']} | "
+            f"Generated {update['generated_session']} | "
+            f"Status {update['status']} | "
+            f"Entry {update.get('entry_date') or 'NOT_REACHED'} | "
+            f"Event {update.get('event_date') or 'NONE'}"
+        )
+else:
+    print("No prior plan status changes.")
 
 technical_candidates = (
     bullish_stocks
@@ -2087,16 +3147,77 @@ for stock in catalyst_candidates:
         f"{ticker}..."
     )
 
-    news = get_recent_news(
-        ticker,
-        days_back=NEWS_LOOKBACK_DAYS,
-        limit=NEWS_ARTICLE_LIMIT
-    )
+    news_request_failed = False
 
-    news = validate_news_timestamps(
-        ticker,
-        news,
-        NEWS_LOOKBACK_DAYS
+    try:
+        news = get_recent_news(
+            ticker,
+            days_back=NEWS_LOOKBACK_DAYS,
+            limit=NEWS_ARTICLE_LIMIT
+        )
+
+        news_validation = validate_news_timestamps(
+            ticker,
+            news,
+            NEWS_LOOKBACK_DAYS,
+            now_utc=SCAN_AS_OF_UTC,
+            include_diagnostics=True
+        )
+
+    except Exception as news_error:
+        news_request_failed = True
+        news_validation = {
+            "articles": [],
+            "integrity": {
+                "status": "UNAVAILABLE",
+                "reason": "NEWS_API_FAILED",
+                "source": "MASSIVE",
+                "as_of_utc": SCAN_AS_OF_UTC.isoformat().replace(
+                    "+00:00",
+                    "Z"
+                ),
+                "lookback_days": NEWS_LOOKBACK_DAYS,
+                "oldest_accepted_utc": None,
+                "newest_accepted_utc": None,
+                "error_type": type(news_error).__name__,
+                "counts": {
+                    "RETRIEVED": 0,
+                    "ACCEPTED": 0,
+                    "MISSING": 0,
+                    "MALFORMED": 0,
+                    "FUTURE": 0,
+                    "STALE": 0
+                }
+            }
+        }
+
+        print(
+            f"{ticker}: News retrieval failed; "
+            "continuing with quarantined empty news | "
+            f"{type(news_error).__name__}"
+        )
+
+    news = news_validation[
+        "articles"
+    ]
+
+    stock[
+        "news_integrity"
+    ] = news_validation[
+        "integrity"
+    ]
+
+    news_counts = stock[
+        "news_integrity"
+    ]["counts"]
+
+    print(
+        f"{ticker}: News integrity | "
+        f"Accepted {news_counts['ACCEPTED']} | "
+        f"Missing {news_counts['MISSING']} | "
+        f"Malformed {news_counts['MALFORMED']} | "
+        f"Future {news_counts['FUTURE']} | "
+        f"Stale {news_counts['STALE']}"
     )
 
     # Save only timestamp-validated news
@@ -2121,7 +3242,8 @@ for stock in catalyst_candidates:
             )
 
     # Respect API rate limits
-    time.sleep(13)
+    if not news_request_failed:
+        time.sleep(13)
 
 # ==========================================
 # CLAUDE CATALYST ANALYSIS
@@ -2163,6 +3285,16 @@ for stock in catalyst_candidates:
         stock["final_score"] = (
             final_result["final_score"]
         )
+
+        stock["final_score_diagnostics"] = {
+            "raw_final_score": final_result.get(
+                "raw_final_score"
+            ),
+            "score_cap_applied": final_result.get(
+                "score_cap_applied",
+                False
+            )
+        }
 
         stock["score_adjustment"] = (
             final_result["adjustment"]
@@ -2272,6 +3404,35 @@ for stock in catalyst_candidates:
             f"Claude analysis failed - {e}"
         )
 
+        catalyst_analysis = (
+            build_unavailable_catalyst_result(
+                ticker,
+                type(e).__name__
+            )
+        )
+
+        stock["catalyst_analysis"] = catalyst_analysis
+
+        final_result = calculate_final_score(
+            stock,
+            catalyst_analysis
+        )
+
+        stock["final_score"] = final_result["final_score"]
+        stock["score_adjustment"] = final_result["adjustment"]
+        stock["setup_type"] = "TECHNICAL-ONLY / CATALYST UNAVAILABLE"
+        stock["final_score_diagnostics"] = {
+            "raw_final_score": final_result.get(
+                "raw_final_score"
+            ),
+            "score_cap_applied": final_result.get(
+                "score_cap_applied",
+                False
+            )
+        }
+
+        final_candidates.append(stock)
+
 # ==========================================
 # SORT FINAL CANDIDATES
 # ==========================================
@@ -2304,12 +3465,39 @@ for stock in final_candidates:
 
     try:
 
-        options = get_option_chain(
+        option_chain_result = get_option_chain(
             ticker=ticker,
             stock_price=stock["price"],
-            direction=stock["trend"]
+            direction=stock["trend"],
+            market_session_date=
+            stock["market_session_date"],
+            include_freshness=True
         )
 
+        options = option_chain_result[
+            "contracts"
+        ]
+
+        option_freshness = option_chain_result[
+            "freshness"
+        ]
+
+        stock["option_freshness"] = (
+            option_freshness
+        )
+
+        stock["option_data_status"] = (
+            option_freshness.get(
+                "status",
+                "UNKNOWN"
+            )
+        )
+
+        stock["option_data_source"] = (
+            option_freshness.get(
+                "source"
+            )
+        )
 
         options = rank_option_contracts(
             options
@@ -2354,6 +3542,39 @@ for stock in final_candidates:
             "option_candidates"
         ] = []
 
+        stock["option_freshness"] = {
+            "status": "UNAVAILABLE",
+            "reason": "OPTION_ANALYSIS_FAILED",
+            "source": "ALPACA_INDICATIVE",
+            "expected_session": str(
+                stock.get(
+                    "market_session_date"
+                )
+            ),
+            "market_session_close": None,
+            "chain_latest_timestamp": None,
+            "chain_close_lag_minutes": None,
+            "counts": {},
+            "liquidity": {
+                "status": "UNAVAILABLE",
+                "reason": "OPTION_ANALYSIS_FAILED",
+                "minimum_open_interest": None,
+                "acceptable_open_interest_sessions": [],
+                "open_interest_counts": {},
+                "daily_volume_counts": {},
+                "daily_volume_scoring_policy": "FRESH_ONLY",
+                "score_normalizes_when_daily_volume_unavailable": True
+            }
+        }
+
+        stock[
+            "option_data_status"
+        ] = "UNAVAILABLE"
+
+        stock[
+            "option_data_source"
+        ] = "ALPACA_INDICATIVE"
+
 # ==========================================
 # EARNINGS RISK ANALYSIS
 # ==========================================
@@ -2376,8 +3597,26 @@ for stock in final_candidates:
 
     try:
 
-        earnings = get_next_earnings(
-            ticker
+        earnings_lookup = get_earnings_lookup(
+            ticker,
+            now_utc=SCAN_AS_OF_UTC
+        )
+
+        earnings = earnings_lookup[
+            "event"
+        ]
+
+        earnings_data_status = (
+            earnings_lookup[
+                "earnings_data_status"
+            ]
+        )
+
+        calendar_metadata = (
+            earnings_lookup.get(
+                "calendar_metadata",
+                {}
+            )
         )
 
         earnings_risk = (
@@ -2388,6 +3627,101 @@ for stock in final_candidates:
 
 
         stock["earnings"] = earnings
+        stock["earnings_event_timing"] = (
+            earnings.get("event_timing", "UNKNOWN")
+            if earnings is not None
+            else None
+        )
+
+        stock[
+            "earnings_data_status"
+        ] = earnings_data_status
+
+        stock[
+            "earnings_calendar_status"
+        ] = calendar_metadata.get(
+            "status",
+            "UNAVAILABLE"
+        )
+
+        stock[
+            "earnings_calendar_fetched_at"
+        ] = calendar_metadata.get(
+            "fetched_at_utc"
+        )
+
+        stock[
+            "earnings_calendar_age_minutes"
+        ] = calendar_metadata.get(
+            "age_minutes"
+        )
+
+        stock[
+            "earnings_source"
+        ] = calendar_metadata.get(
+            "source"
+        )
+
+        stock[
+            "earnings_scan_as_of_utc"
+        ] = calendar_metadata.get(
+            "scan_as_of_utc"
+        )
+
+        stock[
+            "earnings_market_date"
+        ] = calendar_metadata.get(
+            "scan_market_date"
+        )
+
+        stock[
+            "earnings_cache_window"
+        ] = calendar_metadata.get(
+            "cache_window"
+        )
+
+        stock[
+            "earnings_market_session_close"
+        ] = calendar_metadata.get(
+            "market_session_close_utc"
+        )
+
+        stock[
+            "earnings_cache_rejection_reason"
+        ] = calendar_metadata.get(
+            "cache_rejection_reason"
+        )
+
+        stock[
+            "earnings_calendar_refresh_reason"
+        ] = calendar_metadata.get(
+            "refresh_reason"
+        )
+
+        stock[
+            "earnings_prior_confirmed_date"
+        ] = calendar_metadata.get(
+            "prior_confirmed_earnings_date"
+        )
+
+        stock[
+            "earnings_previous_date"
+        ] = calendar_metadata.get(
+            "previous_earnings_date"
+        )
+
+        stock[
+            "earnings_date_changed"
+        ] = calendar_metadata.get(
+            "earnings_date_changed",
+            False
+        )
+
+        stock[
+            "earnings_event_continuity_status"
+        ] = calendar_metadata.get(
+            "event_continuity_status"
+        )
 
         stock["earnings_risk"] = (
             earnings_risk[
@@ -2417,15 +3751,23 @@ for stock in final_candidates:
             ]
 
 
+            earnings_day_text = (
+                f"{abs(stock['days_until_earnings'])} days since"
+                if stock["earnings_risk"] == "POST_EVENT"
+                else f"{stock['days_until_earnings']} days"
+            )
+
             print(
                 f"{ticker}: "
                 f"Earnings "
                 f"{stock['earnings_date']} | "
-                f"{stock['days_until_earnings']} days | "
+                f"{earnings_day_text} | "
                 f"Risk: "
                 f"{stock['earnings_risk']} | "
                 f"Penalty: "
-                f"-{stock['earnings_penalty']}"
+                f"-{stock['earnings_penalty']} | "
+                f"Calendar: "
+                f"{stock['earnings_calendar_status']}"
             )
 
 
@@ -2437,10 +3779,34 @@ for stock in final_candidates:
                 "days_until_earnings"
             ] = None
 
-            print(
-                f"{ticker}: "
-                f"No upcoming earnings found."
-            )
+            if (
+                    earnings_data_status
+                    == "DATE_UNCONFIRMED"
+            ):
+                print(
+                    f"{ticker}: Earnings date "
+                    "unconfirmed in fresh "
+                    f"{calendar_metadata.get('horizon', 'calendar')} "
+                    "calendar | Calendar: "
+                    f"{stock['earnings_calendar_status']}"
+                )
+
+            elif (
+                    earnings_data_status
+                    == "STALE_CALENDAR"
+            ):
+                print(
+                    f"{ticker}: Earnings calendar "
+                    "stale; date unavailable | "
+                    f"{earnings_lookup.get('error')}"
+                )
+
+            else:
+                print(
+                    f"{ticker}: Earnings calendar "
+                    "unavailable | "
+                    f"{earnings_lookup.get('error')}"
+                )
 
 
     except Exception as e:
@@ -2451,10 +3817,53 @@ for stock in final_candidates:
         )
 
         stock["earnings"] = None
+        stock["earnings_event_timing"] = None
         stock["earnings_date"] = None
         stock["days_until_earnings"] = None
         stock["earnings_risk"] = "UNKNOWN"
         stock["earnings_penalty"] = 0
+        stock[
+            "earnings_data_status"
+        ] = "CALENDAR_UNAVAILABLE"
+        stock[
+            "earnings_calendar_status"
+        ] = "UNAVAILABLE"
+        stock[
+            "earnings_calendar_fetched_at"
+        ] = None
+        stock[
+            "earnings_calendar_age_minutes"
+        ] = None
+        stock[
+            "earnings_source"
+        ] = None
+        stock[
+            "earnings_scan_as_of_utc"
+        ] = SCAN_AS_OF_UTC.isoformat().replace(
+            "+00:00",
+            "Z"
+        )
+        stock[
+            "earnings_market_date"
+        ] = None
+        stock[
+            "earnings_cache_window"
+        ] = None
+        stock[
+            "earnings_market_session_close"
+        ] = None
+        stock[
+            "earnings_cache_rejection_reason"
+        ] = "EARNINGS_LOOKUP_FAILED"
+        stock[
+            "earnings_calendar_refresh_reason"
+        ] = None
+        stock["earnings_prior_confirmed_date"] = None
+        stock["earnings_previous_date"] = None
+        stock["earnings_date_changed"] = False
+        stock["earnings_event_continuity_status"] = (
+            "UNAVAILABLE"
+        )
 
 # ==========================================
 # OPTION / EARNINGS RELATIONSHIP
@@ -2504,6 +3913,34 @@ for stock in final_candidates:
 
     ticker = stock["ticker"]
 
+    market_session_date = stock.get(
+        "market_session_date"
+    )
+
+    stock["volume_integrity"] = {
+        "status": "UNAVAILABLE",
+        "reason": "VOLUME_PROFILE_UNAVAILABLE",
+        "source": "ALPACA_SIP_30_MINUTE",
+        "expected_session":
+            market_session_date,
+        "actual_session": None
+    }
+
+    stock.update(
+        build_entry_plan(
+            stock,
+            None,
+            missing_volume_reason=
+                "VOLUME_PROFILE_UNAVAILABLE"
+        )
+    )
+
+    stock["volume_target_validation"] = (
+        build_unavailable_target_validation(
+            "VOLUME_PROFILE_UNAVAILABLE"
+        )
+    )
+
 
     print()
 
@@ -2524,6 +3961,17 @@ for stock in final_candidates:
 
         if volume_result is None:
 
+            stock["volume_integrity"] = {
+                "status": "UNAVAILABLE",
+                "reason":
+                    "NO_VOLUME_PROFILE_RETURNED",
+                "source":
+                    "ALPACA_SIP_30_MINUTE",
+                "expected_session":
+                    market_session_date,
+                "actual_session": None
+            }
+
             stock[
                 "volume_profile"
             ] = None
@@ -2535,6 +3983,21 @@ for stock in final_candidates:
             stock[
                 "nearest_volume_zones"
             ] = {}
+
+            stock.update(
+                build_entry_plan(
+                    stock,
+                    None,
+                    missing_volume_reason=
+                        "NO_VOLUME_PROFILE_RETURNED"
+                )
+            )
+
+            stock["volume_target_validation"] = (
+                build_unavailable_target_validation(
+                    "NO_VOLUME_PROFILE_RETURNED"
+                )
+            )
 
             print(
                 f"{ticker}: "
@@ -2570,11 +4033,18 @@ for stock in final_candidates:
 
             volume_session_date = None
 
-        market_session_date = stock.get(
-            "market_session_date"
-        )
-
         if volume_session_date is None:
+            stock["volume_integrity"] = {
+                "status": "REJECTED",
+                "reason":
+                    "VOLUME_SESSION_UNDETERMINED",
+                "source":
+                    "ALPACA_SIP_30_MINUTE",
+                "expected_session":
+                    market_session_date,
+                "actual_session": None
+            }
+
             print(
                 f"{ticker}: DATA WARNING - "
                 f"Could not determine latest "
@@ -2593,12 +4063,39 @@ for stock in final_candidates:
                 "nearest_volume_zones"
             ] = {}
 
+            stock.update(
+                build_entry_plan(
+                    stock,
+                    None,
+                    missing_volume_reason=
+                        "VOLUME_SESSION_UNDETERMINED"
+                )
+            )
+
+            stock["volume_target_validation"] = (
+                build_unavailable_target_validation(
+                    "VOLUME_SESSION_UNDETERMINED"
+                )
+            )
+
             continue
 
         if (
                 volume_session_date
                 != market_session_date
         ):
+            stock["volume_integrity"] = {
+                "status": "REJECTED",
+                "reason":
+                    "VOLUME_SESSION_MISMATCH",
+                "source":
+                    "ALPACA_SIP_30_MINUTE",
+                "expected_session":
+                    market_session_date,
+                "actual_session":
+                    volume_session_date
+            }
+
             print(
                 f"{ticker}: DATA WARNING - "
                 f"Volume session mismatch | "
@@ -2618,11 +4115,101 @@ for stock in final_candidates:
                 "nearest_volume_zones"
             ] = {}
 
+            stock.update(
+                build_entry_plan(
+                    stock,
+                    None,
+                    missing_volume_reason=
+                        "VOLUME_SESSION_MISMATCH"
+                )
+            )
+
+            stock["volume_target_validation"] = (
+                build_unavailable_target_validation(
+                    "VOLUME_SESSION_MISMATCH"
+                )
+            )
+
             continue
+
+        stock["volume_integrity"] = {
+            "status": "FRESH",
+            "reason": None,
+            "source": "ALPACA_SIP_30_MINUTE",
+            "expected_session":
+                market_session_date,
+            "actual_session":
+                volume_session_date
+        }
 
         # ======================================
         # DAILY / TRADE REFERENCE LEVELS
         # ======================================
+
+        entry_plan = build_entry_plan(
+            stock,
+            volume_result
+        )
+
+        stock.update(
+            entry_plan
+        )
+
+        extension_request = (
+            plan_target_profile_extension(
+                stock,
+                volume_result
+            )
+        )
+
+        stock[
+            "target_profile_extension_request"
+        ] = extension_request
+
+        validation_context = {
+            "status": "NOT_REQUESTED",
+            "reason": extension_request[
+                "reason"
+            ],
+            "profiles": {},
+            "validation_clusters": []
+        }
+
+        if extension_request["required"]:
+            print(
+                f"{ticker}: Target path exceeds "
+                "base profile; loading bounded "
+                "extended history"
+            )
+
+            try:
+                validation_context = (
+                    build_target_validation_context(
+                        ticker,
+                        volume_result
+                    )
+                )
+
+            except Exception as extension_error:
+                validation_context = {
+                    "status": "FAILED",
+                    "reason":
+                        "EXTENDED_HISTORY_FETCH_FAILED",
+                    "error_type":
+                        type(extension_error).__name__,
+                    "profiles": {},
+                    "validation_clusters": []
+                }
+
+                print(
+                    f"{ticker}: Extended target "
+                    "history unavailable - "
+                    f"{extension_error}"
+                )
+
+        stock[
+            "target_profile_extension"
+        ] = validation_context
 
         reference_levels = {
 
@@ -2697,6 +4284,16 @@ for stock in final_candidates:
             "nearest_volume_zones"
         ] = nearest_zones
 
+        stock["volume_target_validation"] = (
+            validate_target_paths(
+                stock,
+                volume_result,
+                comparisons,
+                validation_context=
+                    validation_context
+            )
+        )
+
         print(
             f"{ticker}: Latest volume session "
             f"{volume_result.get('latest_session_date')}"
@@ -2705,8 +4302,22 @@ for stock in final_candidates:
         print(
             f"{ticker}: "
             f"{len(volume_result['confluence_clusters'])}"
-            f"volume clusters found"
+            f" volume clusters found"
         )
+
+        if stock.get("entry_range_low") is not None:
+            print(
+                f"{ticker}: Entry range "
+                f"${stock['entry_range_low']:.2f}-"
+                f"${stock['entry_range_high']:.2f} | "
+                f"{stock.get('entry_method')}"
+            )
+
+        else:
+            print(
+                f"{ticker}: No validated entry range | "
+                f"{stock.get('entry_range_status')}"
+            )
 
 
         for comparison_name in [
@@ -2756,8 +4367,96 @@ for stock in final_candidates:
                     f"{comparison['boundary_distance_pct']}%"
                 )
 
+        target_validation = stock.get(
+            "volume_target_validation",
+            {}
+        )
+
+        print(
+            "   Target Validation: "
+            f"{target_validation.get('overall_status', 'INVALID')} | "
+            "Coverage "
+            f"{target_validation.get('coverage_status', 'INVALID')} | "
+            "Barriers "
+            f"{target_validation.get('barrier_status', 'UNASSESSED')} | "
+            f"{target_validation.get('mode', 'REPORT_ONLY')}"
+        )
+
+        print(
+            "   Extended History: "
+            f"{target_validation.get('extension_fetch_status', target_validation.get('extension_status', 'NOT_REQUESTED'))} | "
+            "Sessions Used "
+            f"{target_validation.get('extension_sessions_used') or 'N/A'} | "
+            "Coverage Gain "
+            f"{', '.join(target_validation.get('extension_coverage_gain_targets', [])) or 'NONE'} | "
+            "Range "
+            f"${format_report_value(target_validation.get('profile_low'))}-"
+            f"${format_report_value(target_validation.get('profile_high'))}"
+        )
+
+        for target_name in (
+            "TARGET_1",
+            "TARGET_2"
+        ):
+            target_result = (
+                target_validation.get(
+                    "targets",
+                    {}
+                ).get(
+                    target_name,
+                    {}
+                )
+            )
+
+            if not target_result:
+                continue
+
+            print(
+                f"      {target_name}: "
+                f"{target_result.get('status')} | "
+                "Coverage "
+                f"{target_result.get('coverage_status')} | "
+                "Barrier "
+                f"{target_result.get('barrier_status')} | "
+                "Coverage Base/Final "
+                f"{target_result.get('base_coverage_pct')}%/"
+                f"{target_result.get('coverage_pct')}% | "
+                "Source "
+                f"{target_result.get('coverage_source')} | "
+                "Extension "
+                f"{target_result.get('extension_status')} | "
+                "Barriers "
+                f"{target_result.get('barrier_count')}"
+            )
+
+            for barrier_number, barrier in enumerate(
+                target_result.get("barriers", []),
+                start=1
+            ):
+                print(
+                    f"         Barrier {barrier_number}: "
+                    f"${format_report_value(barrier.get('low'))}-"
+                    f"${format_report_value(barrier.get('high'))} | "
+                    f"{barrier.get('strength', 'N/A')} | "
+                    f"Source {barrier.get('profile_source', 'N/A')} | "
+                    f"TF {', '.join(barrier.get('timeframes', [])) or 'N/A'} | "
+                    f"Types {', '.join(barrier.get('level_types', [])) or 'N/A'}"
+                )
+
 
     except Exception as e:
+
+        stock["volume_integrity"] = {
+            "status": "UNAVAILABLE",
+            "reason":
+                "VOLUME_ANALYSIS_FAILED",
+            "source": "ALPACA_SIP_30_MINUTE",
+            "expected_session":
+                market_session_date,
+            "actual_session": None,
+            "error_type":
+                type(e).__name__
+        }
 
         print(
             f"{ticker}: "
@@ -2778,6 +4477,21 @@ for stock in final_candidates:
             "nearest_volume_zones"
         ] = {}
 
+        stock.update(
+            build_entry_plan(
+                stock,
+                None,
+                missing_volume_reason=
+                    "VOLUME_ANALYSIS_FAILED"
+            )
+        )
+
+        stock["volume_target_validation"] = (
+            build_unavailable_target_validation(
+                "VOLUME_ANALYSIS_FAILED"
+            )
+        )
+
 # ==========================================
 # CLAUDE VOLUME PROFILE ANALYSIS
 # ==========================================
@@ -2793,6 +4507,25 @@ for stock in final_candidates:
     ticker = stock[
         "ticker"
     ]
+
+    claude_volume_skip_reason = None
+
+    if stock.get("entry_range_status") != "VALIDATED":
+        claude_volume_skip_reason = "ENTRY_PLAN_INVALID"
+    elif not stock.get("option_candidates"):
+        claude_volume_skip_reason = "OPTION_DATA_INCOMPLETE"
+
+    if claude_volume_skip_reason:
+        stock["volume_analysis"] = None
+        stock["volume_analysis_skip_reason"] = (
+            claude_volume_skip_reason
+        )
+        print()
+        print(
+            f"{ticker}: Skipping Claude volume analysis | "
+            f"{claude_volume_skip_reason}"
+        )
+        continue
 
 
     volume_profile = stock.get(
@@ -3043,21 +4776,107 @@ for stock in final_candidates:
         quality["event_status"]
     )
 
+    stock["trade_quality_diagnostics"] = {
+        "raw_trade_quality": quality.get(
+            "raw_trade_quality"
+        ),
+        "score_cap_applied": quality.get(
+            "score_cap_applied",
+            False
+        ),
+        "score_components": quality.get(
+            "score_components",
+            {}
+        )
+    }
+
+    stock["score_diagnostics"] = {
+        "technical_cap_applied": (
+            stock.get(
+                "technical_score_diagnostics",
+                {}
+            ).get("score_cap_applied", False)
+        ),
+        "final_cap_applied": (
+            stock.get(
+                "final_score_diagnostics",
+                {}
+            ).get("score_cap_applied", False)
+        ),
+        "trade_quality_cap_applied": quality.get(
+            "score_cap_applied",
+            False
+        ),
+        "technical_raw_before_structure": (
+            stock.get("technical_score_diagnostics", {})
+            .get("raw_score_before_structure")
+        ),
+        "technical_before_final_bounds": (
+            stock.get("technical_score_diagnostics", {})
+            .get("score_before_final_bounds")
+        ),
+        "catalyst_adjusted_raw": (
+            stock.get("final_score_diagnostics", {})
+            .get("raw_final_score")
+        ),
+        "trade_quality_raw": quality.get(
+            "raw_trade_quality"
+        )
+    }
+
+    stock["catalyst_score"] = (
+        (stock.get("catalyst_analysis") or {})
+        .get("catalyst_score")
+    )
+
 
     # ======================================
     # ENTRY STATUS
     # ======================================
 
-    entry_info = calculate_entry_status(
-        stock
+    stock["entry_plan_generated_session"] = (
+        stock.get("market_session_date")
     )
 
+    entry_lifecycle = build_entry_lifecycle(
+        stock,
+        current_session=stock.get(
+            "market_session_date"
+        ),
+        generated_session=stock.get(
+            "entry_plan_generated_session"
+        ),
+        session_dates=spy_df["date"].tolist()
+    )
+
+    stock["entry_lifecycle"] = entry_lifecycle
+
     stock["entry_distance_pct"] = (
-        entry_info["entry_distance_pct"]
+        entry_lifecycle["entry_distance_pct"]
     )
 
     stock["entry_status"] = (
-        entry_info["entry_status"]
+        entry_lifecycle["entry_status"]
+    )
+
+    stock["data_integrity"] = (
+        build_candidate_integrity(
+            stock
+        )
+    )
+
+    stock["prior_plan_lifecycle"] = (
+        plan_reconciliation.get(
+            "latest_by_ticker",
+            {}
+        ).get(stock.get("ticker"))
+        or {}
+    )
+
+    stock["actionability"] = (
+        build_candidate_actionability(
+            stock
+        )
     )
 
 
@@ -3089,17 +4908,252 @@ final_candidates = list(
 # ==========================================
 
 final_candidates.sort(
-    key=lambda x: x["trade_quality"],
+    key=lambda x: (
+        x.get("trade_quality") is not None,
+        get_summary_rank_score(x)
+    ),
     reverse=True
+)
+
+for stock in final_candidates:
+    stock["candidate_bucket"] = get_candidate_bucket(stock)
+
+final_option_candidates = [
+    stock
+    for stock in final_candidates
+    if stock["candidate_bucket"] == "FINAL_OPTIONS"
+]
+
+deferred_candidates = [
+    stock
+    for stock in final_candidates
+    if stock["candidate_bucket"] != "FINAL_OPTIONS"
+]
+
+
+scan_integrity_summary = (
+    build_scan_integrity_summary(
+        final_candidates,
+        list(
+            daily_integrity_records.values()
+        ),
+        SCAN_AS_OF_UTC
+    )
+)
+
+
+print()
+print("=" * 70)
+print("OVERALL DATA INTEGRITY")
+print("=" * 70)
+
+integrity_candidate_counts = (
+    scan_integrity_summary[
+        "candidate_counts"
+    ]
+)
+
+integrity_daily_counts = (
+    scan_integrity_summary[
+        "daily_counts"
+    ]
+)
+
+print(
+    "Status: "
+    f"{scan_integrity_summary['status']} | "
+    "Ruleset: "
+    f"v{scan_integrity_summary['ruleset_version']}"
+)
+
+print(
+    "Scan As Of: "
+    f"{scan_integrity_summary['scan_as_of_utc']}"
+)
+
+print(
+    "Stale Data Used In Scoring: "
+    f"{'YES' if scan_integrity_summary['stale_data_used'] else 'NO'}"
+)
+
+print(
+    "Evaluated Setups: "
+    f"PASS {integrity_candidate_counts['PASS']} | "
+    "DEGRADED "
+    f"{integrity_candidate_counts['DEGRADED']} | "
+    f"FAIL {integrity_candidate_counts['FAIL']}"
+)
+
+print(
+    "Daily Coverage: "
+    f"Aligned {integrity_daily_counts['ALIGNED']}/"
+    f"{integrity_daily_counts['TOTAL']} | "
+    f"Rejected {integrity_daily_counts['REJECTED']} | "
+    "Unavailable "
+    f"{integrity_daily_counts['UNAVAILABLE']} | "
+    f"Errors {integrity_daily_counts['ERROR']}"
+)
+
+integrity_news_counts = (
+    scan_integrity_summary[
+        "news_counts"
+    ]
+)
+
+print(
+    "News Articles: "
+    f"Retrieved {integrity_news_counts['RETRIEVED']} | "
+    f"Accepted {integrity_news_counts['ACCEPTED']} | "
+    f"Missing {integrity_news_counts['MISSING']} | "
+    f"Malformed {integrity_news_counts['MALFORMED']} | "
+    f"Future {integrity_news_counts['FUTURE']} | "
+    f"Stale {integrity_news_counts['STALE']}"
+)
+
+integrity_quote_counts = (
+    scan_integrity_summary[
+        "option_quote_counts"
+    ]
+)
+
+print(
+    "Option Quotes: "
+    f"Fresh {integrity_quote_counts['FRESH']} | "
+    f"Stale {integrity_quote_counts['STALE']} | "
+    f"Missing {integrity_quote_counts['MISSING']} | "
+    f"Malformed {integrity_quote_counts['MALFORMED']} | "
+    f"Future {integrity_quote_counts['FUTURE']} | "
+    "Session Mismatch "
+    f"{integrity_quote_counts['SESSION_MISMATCH']}"
+)
+
+integrity_oi_counts = scan_integrity_summary.get(
+    "open_interest_counts",
+    {}
+)
+
+print(
+    "Open Interest: "
+    f"Fresh {integrity_oi_counts.get('FRESH', 0)} | "
+    f"Stale {integrity_oi_counts.get('STALE', 0)} | "
+    f"Missing {integrity_oi_counts.get('MISSING', 0)} | "
+    f"Malformed {integrity_oi_counts.get('MALFORMED', 0)} | "
+    f"Future {integrity_oi_counts.get('FUTURE', 0)} | "
+    "Below Minimum "
+    f"{integrity_oi_counts.get('BELOW_MINIMUM', 0)}"
+)
+
+integrity_oi_dates = scan_integrity_summary.get(
+    "open_interest_date_counts",
+    {}
+)
+integrity_oi_ages = scan_integrity_summary.get(
+    "open_interest_age_session_counts",
+    {}
+)
+
+print(
+    "Open Interest Dates: "
+    + (
+        ", ".join(
+            f"{value}={count}"
+            for value, count in sorted(integrity_oi_dates.items())
+        )
+        or "NONE"
+    )
+)
+
+print(
+    "Open Interest Age (Sessions): "
+    + (
+        ", ".join(
+            f"{value}={count}"
+            for value, count in sorted(integrity_oi_ages.items())
+        )
+        or "NONE"
+    )
+)
+
+integrity_option_volume_counts = scan_integrity_summary.get(
+    "daily_option_volume_counts",
+    {}
+)
+
+print(
+    "Daily Option Volume: "
+    f"Fresh {integrity_option_volume_counts.get('FRESH', 0)} | "
+    "Unavailable "
+    f"{integrity_option_volume_counts.get('UNAVAILABLE', 0)} | "
+    f"Stale {integrity_option_volume_counts.get('STALE', 0)} | "
+    f"Malformed {integrity_option_volume_counts.get('MALFORMED', 0)} | "
+    f"Future {integrity_option_volume_counts.get('FUTURE', 0)}"
+)
+
+integrity_earnings_counts = (
+    scan_integrity_summary[
+        "earnings_counts"
+    ]
+)
+
+print(
+    "Earnings Coverage: "
+    f"Confirmed {integrity_earnings_counts['CONFIRMED']} | "
+    "Recent Event "
+    f"{integrity_earnings_counts.get('RECENT_EVENT_CONFIRMED', 0)} | "
+    "Unconfirmed "
+    f"{integrity_earnings_counts['DATE_UNCONFIRMED']} | "
+    "Stale Calendar "
+    f"{integrity_earnings_counts['STALE_CALENDAR']} | "
+    "Unavailable "
+    f"{integrity_earnings_counts['CALENDAR_UNAVAILABLE']} | "
+    f"Other {integrity_earnings_counts['OTHER']}"
+)
+
+for component_name, counts in (
+    scan_integrity_summary[
+        "component_counts"
+    ].items()
+):
+    print(
+        f"{component_name.title()}: "
+        f"PASS {counts['PASS']} | "
+        f"DEGRADED {counts['DEGRADED']} | "
+        f"FAIL {counts['FAIL']}"
+    )
+
+integrity_reasons = (
+    scan_integrity_summary.get(
+        "reason_codes",
+        []
+    )
+)
+
+print(
+    "Reasons: "
+    + (
+        ", ".join(
+            integrity_reasons
+        )
+        if integrity_reasons
+        else "NONE"
+    )
 )
 
 
 print()
 print(
-    "Final ranked tickers:",
+    "Final option tickers:",
     [
         stock["ticker"]
-        for stock in final_candidates
+        for stock in final_option_candidates
+    ]
+)
+
+print(
+    "Deferred / excluded setups:",
+    [
+        stock["ticker"]
+        for stock in deferred_candidates
     ]
 )
 
@@ -3110,7 +5164,7 @@ print(
 
 print()
 print("=" * 70)
-print("FINAL OPTIONS SWING TRADE RANKING")
+print("EVALUATED OPTIONS SETUP DETAILS")
 print("=" * 70)
 
 
@@ -3127,6 +5181,54 @@ for number, stock in enumerate(
     print()
     print(
         f"#{number} {stock['ticker']}"
+    )
+
+    print(
+        "Candidate Bucket: "
+        f"{stock.get('candidate_bucket', 'UNCLASSIFIED')}"
+    )
+
+    candidate_integrity = stock.get(
+        "data_integrity",
+        {}
+    ) or {}
+
+    candidate_reasons = (
+        candidate_integrity.get(
+            "reason_codes",
+            []
+        )
+    )
+
+    print(
+        "Data Integrity: "
+        f"{candidate_integrity.get('status', 'UNKNOWN')} | "
+        "Stale Data Used "
+        f"{'YES' if candidate_integrity.get('stale_data_used') else 'NO'} | "
+        "Reasons "
+        + (
+            ", ".join(
+                candidate_reasons
+            )
+            if candidate_reasons
+            else "NONE"
+        )
+    )
+
+    component_status_text = " | ".join(
+        f"{name.title()} "
+        f"{component.get('status', 'UNKNOWN')}"
+        for name, component in (
+            candidate_integrity.get(
+                "components",
+                {}
+            ).items()
+        )
+    )
+
+    print(
+        "Integrity Components: "
+        f"{component_status_text or 'N/A'}"
     )
 
     print(
@@ -3150,6 +5252,13 @@ for number, stock in enumerate(
     )
 
     print(
+        "Catalyst Analysis Status: "
+        f"{catalyst.get('analysis_status', 'AVAILABLE')} | "
+        "Cache Hit "
+        f"{'YES' if catalyst.get('cache_hit') else 'NO'}"
+    )
+
+    print(
         f"Catalyst Direction: "
         f"{catalyst['catalyst_direction']}"
     )
@@ -3166,7 +5275,7 @@ for number, stock in enumerate(
 
     print(
         f"Trade Quality Score: "
-        f"{stock['trade_quality']}/100"
+        f"{format_report_value(stock.get('trade_quality'), decimals=1)}/100"
     )
 
     volume_analysis = (
@@ -3182,12 +5291,53 @@ for number, stock in enumerate(
         f"Score "
         f"{volume_analysis.get('volume_score', 'N/A')}/100 | "
         f"Adjustment "
-        f"{stock.get('volume_adjustment', 0):+d}"
+        f"{stock.get('volume_adjustment', 0):+d} | "
+        "Claude Cache Hit "
+        f"{'YES' if volume_analysis.get('cache_hit') else 'NO'}"
     )
+
+    if stock.get("volume_analysis_skip_reason"):
+        print(
+            "Claude Volume Status: SKIPPED | "
+            f"{stock.get('volume_analysis_skip_reason')}"
+        )
 
     print(
         f"Trade Grade: "
         f"{stock['trade_grade']}"
+    )
+
+    actionability = stock.get("actionability", {}) or {}
+
+    print(
+        "Actionability: "
+        f"{actionability.get('status', 'UNKNOWN')} | "
+        f"{actionability.get('reason', 'UNAVAILABLE')} | "
+        f"{actionability.get('next_step', 'Run a fresh scan.')}"
+    )
+
+    score_diagnostics = stock.get("score_diagnostics", {}) or {}
+
+    print(
+        "Score Caps: "
+        "Technical "
+        f"{'YES' if score_diagnostics.get('technical_cap_applied') else 'NO'} | "
+        "Catalyst-Adjusted "
+        f"{'YES' if score_diagnostics.get('final_cap_applied') else 'NO'} | "
+        "Trade Quality "
+        f"{'YES' if score_diagnostics.get('trade_quality_cap_applied') else 'NO'}"
+    )
+
+    print(
+        "Raw Score Path: "
+        "Technical Pre-Structure "
+        f"{score_diagnostics.get('technical_raw_before_structure', 'N/A')} | "
+        "Technical Pre-Final-Bounds "
+        f"{score_diagnostics.get('technical_before_final_bounds', 'N/A')} | "
+        "Catalyst-Adjusted "
+        f"{score_diagnostics.get('catalyst_adjusted_raw', 'N/A')} | "
+        "Trade Quality "
+        f"{format_report_value(score_diagnostics.get('trade_quality_raw'))}"
     )
 
     print(
@@ -3201,8 +5351,25 @@ for number, stock in enumerate(
     )
 
     print(
-        f"Entry Trigger: "
-        f"${stock['entry']}"
+        f"Entry Method: "
+        f"{stock.get('entry_method', 'N/A')}"
+    )
+
+    if stock.get("entry_breakout_level") is not None:
+        print(
+            "Breakout / Breakdown Level: "
+            f"${format_report_value(stock.get('entry_breakout_level'))}"
+        )
+
+    print(
+        "Entry Range: "
+        f"${format_report_value(stock.get('entry_range_low'))} - "
+        f"${format_report_value(stock.get('entry_range_high'))}"
+    )
+
+    print(
+        "Entry Reference (Risk): "
+        f"${format_report_value(stock.get('entry_reference'))}"
     )
 
     print(
@@ -3217,9 +5384,18 @@ for number, stock in enumerate(
             f"{stock['earnings_date']}"
         )
 
+        earnings_day_label = (
+            "Days Since Earnings"
+            if stock.get("earnings_risk") == "POST_EVENT"
+            else "Days Until Earnings"
+        )
+        earnings_day_value = stock["days_until_earnings"]
+        if stock.get("earnings_risk") == "POST_EVENT":
+            earnings_day_value = abs(earnings_day_value or 0)
+
         print(
-            f"Days Until Earnings: "
-            f"{stock['days_until_earnings']}"
+            f"{earnings_day_label}: "
+            f"{earnings_day_value}"
         )
 
         print(
@@ -3275,38 +5451,206 @@ for number, stock in enumerate(
         )
 
     print(
+        "Earnings Data: "
+        f"{stock.get('earnings_data_status', 'UNKNOWN')} | "
+        "Calendar: "
+        f"{stock.get('earnings_calendar_status', 'UNKNOWN')}"
+    )
+
+    calendar_fetched_at = (
+        stock.get(
+            "earnings_calendar_fetched_at"
+        )
+        or "N/A"
+    )
+
+    calendar_age = stock.get(
+        "earnings_calendar_age_minutes"
+    )
+
+    calendar_age_text = (
+        calendar_age
+        if calendar_age is not None
+        else "N/A"
+    )
+
+    earnings_source = (
+        stock.get(
+            "earnings_source"
+        )
+        or "N/A"
+    )
+
+    print(
+        "Calendar Fetched: "
+        f"{calendar_fetched_at} | "
+        "Age: "
+        f"{calendar_age_text}m | "
+        "Source: "
+        f"{earnings_source}"
+    )
+
+    print(
+        "Calendar Context: "
+        "As Of "
+        f"{stock.get('earnings_scan_as_of_utc') or 'N/A'} | "
+        "Market Date "
+        f"{stock.get('earnings_market_date') or 'N/A'} | "
+        "Window "
+        f"{stock.get('earnings_cache_window') or 'N/A'} | "
+        "Session Close "
+        f"{stock.get('earnings_market_session_close') or 'N/A'} | "
+        "Rejection "
+        f"{stock.get('earnings_cache_rejection_reason') or 'NONE'} | "
+        "Refresh "
+        f"{stock.get('earnings_calendar_refresh_reason') or 'NONE'}"
+    )
+
+    print(
+        "Calendar Continuity: "
+        f"{stock.get('earnings_event_continuity_status') or 'UNKNOWN'} | "
+        "Timing "
+        f"{stock.get('earnings_event_timing') or 'UNKNOWN'} | "
+        "Prior Confirmed "
+        f"{stock.get('earnings_prior_confirmed_date') or 'NONE'} | "
+        "Previous Date "
+        f"{stock.get('earnings_previous_date') or 'NONE'} | "
+        "Date Changed "
+        f"{'YES' if stock.get('earnings_date_changed') else 'NO'}"
+    )
+
+    print(
         f"Entry Status: "
         f"{stock['entry_status']}"
     )
 
+    entry_lifecycle = stock.get("entry_lifecycle", {}) or {}
+
     print(
-        f"Distance to Trigger: "
-        f"{stock['entry_distance_pct']}%"
+        "Entry Plan Lifecycle: "
+        f"{entry_lifecycle.get('status', 'UNKNOWN')} | "
+        "Generated "
+        f"{entry_lifecycle.get('generated_session', 'N/A')} | "
+        f"Age {entry_lifecycle.get('age_sessions', 'N/A')} sessions | "
+        "Fresh Recheck Required YES"
+    )
+
+    prior_lifecycle = stock.get("prior_plan_lifecycle", {}) or {}
+    if prior_lifecycle:
+        print(
+            "Prior Plan Lifecycle: "
+            f"{prior_lifecycle.get('status', 'UNKNOWN')} | "
+            "Generated "
+            f"{prior_lifecycle.get('generated_session', 'N/A')} | "
+            "Entry "
+            f"{prior_lifecycle.get('entry_date') or 'NOT_REACHED'} | "
+            "Plan "
+            f"{prior_lifecycle.get('plan_id', 'N/A')}"
+        )
+
+    print(
+        f"Distance to Range: "
+        f"{format_report_value(stock.get('entry_distance_pct'))}%"
     )
 
     print(
         f"Invalidation / Stop: "
-        f"${stock['stop']}"
+        f"${format_report_value(stock.get('stop'))}"
     )
 
     print(
         f"Target 1: "
-        f"${stock['target_1']}"
+        f"${format_report_value(stock.get('target_1'))}"
     )
 
     print(
         f"Target 2: "
-        f"${stock['target_2']}"
+        f"${format_report_value(stock.get('target_2'))}"
+    )
+
+    target_validation = stock.get(
+        "volume_target_validation",
+        {}
+    ) or {}
+
+    print(
+        "Volume Target Validation: "
+        f"{target_validation.get('overall_status', 'INVALID')} | "
+        "Coverage "
+        f"{target_validation.get('coverage_status', 'INVALID')} | "
+        "Barriers "
+        f"{target_validation.get('barrier_status', 'UNASSESSED')} | "
+        f"{target_validation.get('mode', 'REPORT_ONLY')}"
     )
 
     print(
+        "Target History: "
+        f"{target_validation.get('extension_fetch_status', target_validation.get('extension_status', 'NOT_REQUESTED'))} | "
+        "Sessions Used "
+        f"{target_validation.get('extension_sessions_used') or 'N/A'} | "
+        "Coverage Gain "
+        f"{', '.join(target_validation.get('extension_coverage_gain_targets', [])) or 'NONE'} | "
+        "Range "
+        f"${format_report_value(target_validation.get('profile_low'))}-"
+        f"${format_report_value(target_validation.get('profile_high'))}"
+    )
+
+    for target_name in (
+        "TARGET_1",
+        "TARGET_2"
+    ):
+        target_result = (
+            target_validation.get(
+                "targets",
+                {}
+            ).get(
+                target_name
+            )
+        )
+
+        if not target_result:
+            continue
+
+        print(
+            f"   {target_name}: "
+            f"{target_result.get('status', 'INVALID')} | "
+            "Coverage "
+            f"{target_result.get('coverage_status', 'INVALID')} | "
+            "Barrier "
+            f"{target_result.get('barrier_status', 'UNASSESSED')} | "
+            "Coverage Base/Final "
+            f"{target_result.get('base_coverage_pct', 0)}%/"
+            f"{target_result.get('coverage_pct', 0)}% | "
+            "Source "
+            f"{target_result.get('coverage_source', 'NONE')} | "
+            "Extension "
+            f"{target_result.get('extension_status', 'NOT_REQUIRED')} | "
+            "Barriers "
+            f"{target_result.get('barrier_count', 0)}"
+        )
+
+        for barrier_number, barrier in enumerate(
+            target_result.get("barriers", []),
+            start=1
+        ):
+            print(
+                f"      Barrier {barrier_number}: "
+                f"${format_report_value(barrier.get('low'))}-"
+                f"${format_report_value(barrier.get('high'))} | "
+                f"{barrier.get('strength', 'N/A')} | "
+                f"Source {barrier.get('profile_source', 'N/A')} | "
+                f"TF {', '.join(barrier.get('timeframes', [])) or 'N/A'} | "
+                f"Types {', '.join(barrier.get('level_types', [])) or 'N/A'}"
+            )
+
+    print(
         f"Risk Per Share: "
-        f"${stock['risk_per_share']}"
+        f"${format_report_value(stock.get('risk_per_share'))}"
     )
 
     print(
         f"Underlying Risk: "
-        f"{stock['risk_pct']}%"
+        f"{format_report_value(stock.get('risk_pct'))}%"
     )
 
     print(
@@ -3316,7 +5660,7 @@ for number, stock in enumerate(
 
     print(
         f"Best Option Quality: "
-        f"{stock['best_option_score']}/100"
+        f"{format_report_value(stock.get('best_option_score'), decimals=1)}/100"
     )
 
 
@@ -3332,6 +5676,75 @@ for number, stock in enumerate(
     option_candidates = stock.get(
         "option_candidates",
         []
+    )
+
+    option_freshness = stock.get(
+        "option_freshness",
+        {}
+    ) or {}
+
+    print(
+        "Option Data: "
+        f"{option_freshness.get('status', 'UNKNOWN')} | "
+        "Source "
+        f"{option_freshness.get('source', 'N/A')} | "
+        "Reason "
+        f"{option_freshness.get('reason') or 'NONE'}"
+    )
+
+    print(
+        "Quote Session: "
+        f"{option_freshness.get('expected_session', 'N/A')} | "
+        "Chain Latest "
+        f"{option_freshness.get('chain_latest_timestamp', 'N/A')} | "
+        "Close Lag "
+        f"{option_freshness.get('chain_close_lag_minutes', 'N/A')}m"
+    )
+
+    option_liquidity = option_freshness.get(
+        "liquidity",
+        {}
+    ) or {}
+
+    print(
+        "Liquidity Integrity: "
+        f"{option_liquidity.get('status', 'UNKNOWN')} | "
+        "Minimum OI "
+        f"{option_liquidity.get('minimum_open_interest', 'N/A')} | "
+        "Daily Volume Policy "
+        f"{option_liquidity.get('daily_volume_scoring_policy', 'FRESH_ONLY')} | "
+        "Normalize If Unavailable "
+        f"{'YES' if option_liquidity.get('score_normalizes_when_daily_volume_unavailable') else 'NO'}"
+    )
+
+    option_oi_dates = option_liquidity.get(
+        "open_interest_date_counts",
+        {}
+    ) or {}
+    option_oi_ages = option_liquidity.get(
+        "open_interest_age_session_counts",
+        {}
+    ) or {}
+
+    print(
+        "OI Provenance: Dates "
+        + (
+            ", ".join(
+                f"{value}={count}"
+                for value, count in sorted(option_oi_dates.items())
+            )
+            or "NONE"
+        )
+        + " | Ages "
+        + (
+            ", ".join(
+                f"{value} sessions={count}"
+                for value, count in sorted(option_oi_ages.items())
+            )
+            or "NONE"
+        )
+        + " | State "
+        + str(option_liquidity.get("freshness_state", "UNKNOWN"))
     )
 
 
@@ -3386,6 +5799,9 @@ for number, stock in enumerate(
             print(
                 f"   OI "
                 f"{option['open_interest']:,} | "
+                "OI Date/Freshness "
+                f"{option.get('open_interest_date', 'N/A')}/"
+                f"{option.get('open_interest_freshness_status', 'N/A')} | "
                 f"Spread "
                 f"{option['spread_percent']}% | "
                 f"Bid/Ask "
@@ -3396,10 +5812,44 @@ for number, stock in enumerate(
             )
 
             print(
+                "   Score Basis "
+                f"{'+'.join(option.get('score_components_used', [])) or 'N/A'} | "
+                "Normalized "
+                f"{'YES' if option.get('option_score_normalized') else 'NO'} | "
+                "Daily Volume "
+                f"{option.get('daily_volume_freshness_status', 'N/A')} | "
+                "Used "
+                f"{'YES' if option.get('daily_volume_used_in_score') else 'NO'}"
+            )
+
+            print(
                 f"   Earnings: "
                 f"{option['earnings_status']}"
             )
 
+            print(
+                "   Indicative Quote: "
+                f"{option.get('quote_timestamp', 'N/A')} | "
+                "Freshness "
+                f"{option.get('quote_freshness_status', 'N/A')} | "
+                "Close Lag "
+                f"{option.get('quote_close_lag_minutes', 'N/A')}m | "
+                "Chain Lag "
+                f"{option.get('quote_lag_minutes', 'N/A')}m"
+            )
+
+
+    daily_integrity = stock.get("daily_integrity", {}) or {}
+    rs_alignment = stock.get("relative_strength_alignment", {}) or {}
+
+    print(
+        "Daily Session Alignment: "
+        f"{daily_integrity.get('status', 'UNKNOWN')} | "
+        f"{daily_integrity.get('aligned_session_count', 0)}/"
+        f"{daily_integrity.get('expected_session_count', 0)} | "
+        "RS Sessions "
+        f"{rs_alignment.get('aligned_session_count', 0)}"
+    )
 
     print(
         f"RSI: {stock['rsi']}"
@@ -3435,82 +5885,80 @@ for number, stock in enumerate(
 # RESULTS
 # -----------------------------------------
 
-print()
-print("=" * 60)
-print("SCAN RESULTS")
-print("=" * 60)
-
 
 print()
+print("=" * 60)
+print(
+    "SCAN RESULTS | "
+    "T/C/F = Technical/Catalyst/Final Total"
+)
+print("=" * 60)
 
 bullish_stocks.sort(
-    key=lambda x: x["score"],
+    key=get_summary_rank_score,
     reverse=True
 )
 
 bearish_stocks.sort(
-    key=lambda x: x["score"],
+    key=get_summary_rank_score,
     reverse=True
 )
 
-print("BULLISH CANDIDATES")
-print("-" * 60)
+print(
+    f"BULLISH CANDIDATES "
+    f"({len(bullish_stocks)})"
+)
 
 if bullish_stocks:
 
     for stock in bullish_stocks:
-        print(
-            f"{stock['ticker']:6} | "
-            f"{stock['structure']:22} | "
-            f"Score: {stock['score']:3}/100 | "
-            f"Grade: {stock['grade']} | "
-            f"${stock['price']:8.2f} | "
-            f"RSI: {stock['rsi']:5.1f}"
-        )
+        print(format_scan_summary_row(stock))
 
 else:
 
     print("None")
 
 
-print()
-print("BEARISH CANDIDATES")
-print("-" * 60)
+print(
+    f"BEARISH CANDIDATES "
+    f"({len(bearish_stocks)})"
+)
 
 if bearish_stocks:
 
     for stock in bearish_stocks:
-        print(
-            f"{stock['ticker']:6} | "
-            f"{stock['structure']:22} | "
-            f"Score: {stock['score']:3}/100 | "
-            f"Grade: {stock['grade']} | "
-            f"${stock['price']:8.2f} | "
-            f"RSI: {stock['rsi']:5.1f}"
-        )
+        print(format_scan_summary_row(stock))
 
 else:
 
     print("None")
 
 
-print()
-print("NEUTRAL / REJECTED")
-print("-" * 60)
+print(
+    f"NEUTRAL / REJECTED "
+    f"({len(neutral_stocks)})"
+)
 
-for stock in neutral_stocks:
+neutral_summaries = [
+    f"{stock['ticker']} ${stock['price']:.2f}"
+    for stock in neutral_stocks
+]
 
+for index in range(
+    0,
+    len(neutral_summaries),
+    4
+):
     print(
-        f"{stock['ticker']:6} "
-        f"Price: ${stock['price']:8.2f}"
+        " | ".join(
+            neutral_summaries[
+                index:index + 4
+            ]
+        )
     )
 
-
-print()
-print("=" * 60)
-
 print(
-    f"Bullish: {len(bullish_stocks)} | "
+    f"TOTAL | Bullish: {len(bullish_stocks)} | "
     f"Bearish: {len(bearish_stocks)} | "
     f"Neutral: {len(neutral_stocks)}"
 )
@@ -3521,8 +5969,29 @@ print("=" * 60)
 # WRITE CLEAN TRADE REPORT
 # ==========================================
 
-write_trade_report(
-    final_candidates
+try:
+    write_trade_report(
+        final_candidates,
+        integrity_summary=
+            scan_integrity_summary,
+        lifecycle_updates=plan_updates
+    )
+except (OSError, UnicodeError) as report_error:
+    print(
+        "Trade report writing failed; terminal output remains available | "
+        f"{type(report_error).__name__}"
+    )
+
+validation_save = save_validation_signals(
+    final_candidates,
+    scan_as_of_utc=SCAN_AS_OF_UTC
+)
+
+print(
+    "Validation Signals: "
+    f"{validation_save['status']} | "
+    f"Saved {validation_save['saved_count']} | "
+    f"Total {validation_save['total_count']}"
 )
 
 # ==========================================

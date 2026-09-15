@@ -1,4 +1,5 @@
 import os
+import random
 import time
 import requests
 import numpy as np
@@ -44,10 +45,31 @@ INTRADAY_CACHE_DIR = (
 
 INTRADAY_CACHE_MAX_AGE_HOURS = 12
 
+INTRADAY_CHECKPOINT_MAX_AGE_HOURS = 48
 
-INTRADAY_CACHE_VERSION = "v1"
+INTRADAY_REFRESH_OVERLAP_HOURS = 24
+
+INTRADAY_MAX_REQUEST_ATTEMPTS = 6
+
+INTRADAY_RETRY_MAX_SECONDS = 60
+
+INTRADAY_PAGE_DELAY_SECONDS = 0.15
+
+
+INTRADAY_CACHE_VERSION = "v2"
+
+_intraday_http_session = None
 
 PROFILE_LOOKBACK_CALENDAR_DAYS = 220
+
+TARGET_VALIDATION_LOOKBACK_CALENDAR_DAYS = 800
+
+TARGET_VALIDATION_MAX_SESSIONS = 504
+
+TARGET_VALIDATION_PROFILE_PERIODS = [
+    252,
+    504
+]
 
 PROFILE_PERIODS = [
     20,
@@ -56,6 +78,10 @@ PROFILE_PERIODS = [
 ]
 
 PROFILE_BINS = 80
+
+TARGET_VALIDATION_MAX_BINS = 320
+
+TARGET_VALIDATION_COVERAGE_TOLERANCE_DAYS = 7
 
 VALUE_AREA_PERCENT = 0.70
 
@@ -102,14 +128,15 @@ def get_intraday_cache_path(
 
 
 def load_intraday_cache(
-    ticker
+    ticker,
+    allow_expired=False
 ):
     """
     Load recently downloaded intraday bars.
 
     Returns None when:
     - no cache exists
-    - cache is too old
+    - cache is too old and allow_expired is False
     - cache cannot be read
     - cached dataframe is empty
     """
@@ -143,7 +170,15 @@ def load_intraday_cache(
     )
 
 
-    if age_seconds > max_age_seconds:
+    cache_expired = (
+        age_seconds > max_age_seconds
+    )
+
+
+    if (
+        cache_expired
+        and not allow_expired
+    ):
 
         print(
             f"{ticker}: Intraday cache "
@@ -182,21 +217,45 @@ def load_intraday_cache(
         return None
 
 
-    print(
-        f"{ticker}: Using cached Alpaca "
-        f"intraday bars "
-        f"({len(df)} bars)"
-    )
+    if "datetime" not in df.columns:
+        print(
+            f"{ticker}: Intraday cache "
+            "missing datetime coverage"
+        )
+
+        return None
+
+
+    cached_copy = df.copy()
+
+    cached_copy.attrs[
+        "intraday_cache_expired"
+    ] = cache_expired
+
+
+    if cache_expired:
+        print(
+            f"{ticker}: Intraday cache expired; "
+            "using it only as a refresh base"
+        )
+
+    else:
+        print(
+            f"{ticker}: Using cached Alpaca "
+            f"intraday bars "
+            f"({len(df)} bars)"
+        )
 
 
     return (
-        df.copy()
+        cached_copy
     )
 
 
 def save_intraday_cache(
     ticker,
-    df
+    df,
+    requested_start_utc=None
 ):
     """
     Save standardized Alpaca intraday bars
@@ -226,7 +285,60 @@ def save_intraday_cache(
 
     try:
 
-        df.to_pickle(
+        cached_copy = df.copy()
+
+        cache_datetimes = pd.to_datetime(
+            cached_copy["datetime"],
+            utc=True,
+            errors="coerce"
+        ).dropna()
+
+        cached_copy.attrs[
+            "cache_version"
+        ] = INTRADAY_CACHE_VERSION
+
+        cached_copy.attrs[
+            "coverage_start_utc"
+        ] = (
+            cache_datetimes.min().isoformat()
+            if not cache_datetimes.empty
+            else None
+        )
+
+        cached_copy.attrs[
+            "coverage_end_utc"
+        ] = (
+            cache_datetimes.max().isoformat()
+            if not cache_datetimes.empty
+            else None
+        )
+
+        if requested_start_utc is None:
+            requested_start_utc = (
+                cached_copy.attrs.get(
+                    "requested_start_utc"
+                )
+            )
+
+        cached_copy.attrs[
+            "requested_start_utc"
+        ] = (
+            pd.Timestamp(
+                requested_start_utc
+            ).isoformat()
+            if requested_start_utc is not None
+            else None
+        )
+
+        temporary_path = cache_path.with_suffix(
+            f"{cache_path.suffix}.tmp"
+        )
+
+        cached_copy.to_pickle(
+            temporary_path
+        )
+
+        temporary_path.replace(
             cache_path
         )
 
@@ -247,319 +359,572 @@ def save_intraday_cache(
             f"intraday cache - {error}"
         )
 
-def get_intraday_bars(
-    ticker,
-    calendar_days=PROFILE_LOOKBACK_CALENDAR_DAYS
-):
-    """
-    Fetch 30-minute historical stock bars
-    from Alpaca SIP.
 
-    Data is later filtered to regular market
-    hours by filter_regular_session().
-    """
+def get_intraday_checkpoint_path(ticker):
+    """Return the private partial-download checkpoint path."""
 
-    # ==========================================
-    # USE RECENT LOCAL CACHE WHEN AVAILABLE
-    # ==========================================
+    cache_path = get_intraday_cache_path(ticker)
 
-    cached_df = (
-        load_intraday_cache(
-            ticker
-        )
+    return cache_path.with_suffix(
+        f"{cache_path.suffix}.checkpoint"
     )
 
-    if cached_df is not None:
-        return cached_df
+
+def load_intraday_checkpoint(ticker):
+    """Load a recent, structurally valid pagination checkpoint."""
+
+    checkpoint_path = get_intraday_checkpoint_path(
+        ticker
+    )
+
+    if not checkpoint_path.exists():
+        return None
+
+    age_seconds = (
+        time.time()
+        - checkpoint_path.stat().st_mtime
+    )
+
+    if age_seconds > (
+        INTRADAY_CHECKPOINT_MAX_AGE_HOURS
+        * 60
+        * 60
+    ):
+        try:
+            checkpoint_path.unlink()
+        except OSError:
+            pass
+
+        return None
+
+    try:
+        checkpoint = pd.read_pickle(
+            checkpoint_path
+        )
+    except Exception as error:
+        print(
+            f"{ticker}: Could not read intraday "
+            f"checkpoint - {error}"
+        )
+        return None
+
+    required_keys = {
+        "ticker",
+        "request_start_utc",
+        "request_end_utc",
+        "next_page_token",
+        "page_number",
+        "results"
+    }
 
     if (
-        not ALPACA_API_KEY
-        or not ALPACA_SECRET_KEY
+        not isinstance(checkpoint, dict)
+        or not required_keys.issubset(
+            checkpoint
+        )
+        or checkpoint.get("ticker")
+        != ticker.upper()
+        or not isinstance(
+            checkpoint.get("results"),
+            list
+        )
+        or not checkpoint.get(
+            "next_page_token"
+        )
     ):
+        return None
 
-        raise RuntimeError(
-            "Alpaca API credentials "
-            "not found in .env"
+    return checkpoint
+
+
+def save_intraday_checkpoint(
+    ticker,
+    start_time,
+    end_time,
+    next_page_token,
+    page_number,
+    results
+):
+    """Atomically persist completed pages without promoting them."""
+
+    if not next_page_token:
+        return
+
+    INTRADAY_CACHE_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    checkpoint_path = get_intraday_checkpoint_path(
+        ticker
+    )
+    temporary_path = checkpoint_path.with_suffix(
+        f"{checkpoint_path.suffix}.tmp"
+    )
+
+    checkpoint = {
+        "ticker": ticker.upper(),
+        "request_start_utc":
+            pd.Timestamp(start_time).isoformat(),
+        "request_end_utc":
+            pd.Timestamp(end_time).isoformat(),
+        "next_page_token": next_page_token,
+        "page_number": page_number,
+        "results": list(results)
+    }
+
+    try:
+        pd.to_pickle(
+            checkpoint,
+            temporary_path
+        )
+        temporary_path.replace(
+            checkpoint_path
+        )
+    except Exception as error:
+        print(
+            f"{ticker}: Could not save intraday "
+            f"checkpoint - {error}"
         )
 
 
-    # ==========================================
-    # DATE RANGE
-    # ==========================================
+def clear_intraday_checkpoint(ticker):
+    """Remove a completed or incompatible partial checkpoint."""
 
-    # Keep a small historical-data delay so we
-    # do not request the newest SIP data before
-    # it is available on the account.
-    #
-    # Scanner is intended to run after market
-    # close.
+    checkpoint_path = get_intraday_checkpoint_path(
+        ticker
+    )
 
-    end_time = (
-        datetime.now(
-            timezone.utc
+    try:
+        checkpoint_path.unlink(
+            missing_ok=True
         )
-        - timedelta(
-            minutes=20
+    except OSError as error:
+        print(
+            f"{ticker}: Could not clear intraday "
+            f"checkpoint - {error}"
         )
+
+
+def get_intraday_http_session():
+    """Reuse connections across Alpaca pagination requests."""
+
+    global _intraday_http_session
+
+    if _intraday_http_session is None:
+        _intraday_http_session = requests.Session()
+
+    return _intraday_http_session
+
+
+def get_intraday_retry_delay(
+    attempt,
+    response=None
+):
+    """Return a bounded retry delay, honoring numeric Retry-After."""
+
+    if response is not None:
+        retry_after = response.headers.get(
+            "Retry-After"
+        )
+
+        if retry_after is not None:
+            try:
+                return min(
+                    max(
+                        float(retry_after),
+                        0.0
+                    ),
+                    INTRADAY_RETRY_MAX_SECONDS
+                )
+            except (TypeError, ValueError):
+                pass
+
+    backoff = min(
+        2 ** attempt,
+        INTRADAY_RETRY_MAX_SECONDS
+    )
+
+    return min(
+        backoff + random.uniform(0.0, 0.5),
+        INTRADAY_RETRY_MAX_SECONDS
     )
 
 
-    start_time = (
-        end_time
-        - timedelta(
-            days=calendar_days
-        )
-    )
+def download_intraday_window(
+    ticker,
+    start_time,
+    end_time,
+    session=None
+):
+    """Download one complete Alpaca window with resumable pages."""
 
-
-    # ==========================================
-    # ALPACA HISTORICAL STOCK BARS
-    # ==========================================
+    if session is None:
+        session = get_intraday_http_session()
 
     url = (
         "https://data.alpaca.markets"
         f"/v2/stocks/{ticker}/bars"
     )
 
-
     headers = {
-
-        "APCA-API-KEY-ID":
-            ALPACA_API_KEY,
-
+        "APCA-API-KEY-ID": ALPACA_API_KEY,
         "APCA-API-SECRET-KEY":
             ALPACA_SECRET_KEY
     }
 
-
     params = {
-
-        "timeframe":
-            "30Min",
-
-        "start":
-            start_time.isoformat(),
-
-        "end":
-            end_time.isoformat(),
-
-        "adjustment":
-            "split",
-
-        "feed":
-            "sip",
-
-        "sort":
-            "asc",
-
-        "limit":
-            10000
+        "timeframe": "30Min",
+        "start": start_time.isoformat(),
+        "end": end_time.isoformat(),
+        "adjustment": "split",
+        "feed": "sip",
+        "sort": "asc",
+        "limit": 10000
     }
 
+    checkpoint = load_intraday_checkpoint(
+        ticker
+    )
+    expected_start = pd.Timestamp(
+        start_time
+    ).isoformat()
+    expected_end = pd.Timestamp(
+        end_time
+    ).isoformat()
 
-    # ==========================================
-    # DOWNLOAD ALL PAGES
-    # ==========================================
+    if checkpoint is not None and (
+        checkpoint["request_start_utc"]
+        == expected_start
+        and checkpoint["request_end_utc"]
+        == expected_end
+    ):
+        all_results = list(
+            checkpoint["results"]
+        )
+        page_token = checkpoint[
+            "next_page_token"
+        ]
+        page_number = (
+            int(checkpoint["page_number"])
+            + 1
+        )
+        print(
+            f"{ticker}: Resuming Alpaca intraday "
+            f"download at page {page_number}"
+        )
+    else:
+        if checkpoint is not None:
+            clear_intraday_checkpoint(
+                ticker
+            )
 
-    all_results = []
-
-    page_token = None
-
-    page_number = 1
-
+        all_results = []
+        page_token = None
+        page_number = 1
 
     while True:
-
         print(
-            f"Downloading Alpaca intraday "
-            f"page {page_number}..."
+            f"{ticker}: Downloading Alpaca "
+            f"intraday page {page_number}..."
         )
 
-
-        request_params = (
-            params.copy()
-        )
-
+        request_params = params.copy()
 
         if page_token:
-
-            request_params[
-                "page_token"
-            ] = page_token
-
-
-        # ======================================
-        # REQUEST WITH SHORT RETRIES
-        # ======================================
-
-        max_retries = 4
+            request_params["page_token"] = (
+                page_token
+            )
 
         response = None
 
-
         for attempt in range(
-            max_retries
+            INTRADAY_MAX_REQUEST_ATTEMPTS
         ):
-
             try:
-
-                response = requests.get(
+                response = session.get(
                     url,
                     headers=headers,
                     params=request_params,
                     timeout=30
                 )
-
-
-                # Retry temporary API/server
-                # conditions.
-
-                if (
-                    response.status_code
-                    == 429
-
-                    or
-
-                    response.status_code
-                    >= 500
-                ):
-
-                    if attempt < (
-                        max_retries - 1
-                    ):
-
-                        wait_seconds = (
-                            2 ** attempt
-                        )
-
-
-                        print(
-                            f"Alpaca temporary "
-                            f"API issue "
-                            f"({response.status_code}). "
-                            f"Retrying in "
-                            f"{wait_seconds}s..."
-                        )
-
-
-                        time.sleep(
-                            wait_seconds
-                        )
-
-                        continue
-
-
-                response.raise_for_status()
-
-                break
-
-
-            except (
-                requests.exceptions.RequestException
-            ) as error:
-
+            except requests.exceptions.RequestException as error:
                 if attempt >= (
-                    max_retries - 1
+                    INTRADAY_MAX_REQUEST_ATTEMPTS
+                    - 1
                 ):
-
                     raise
 
-
                 wait_seconds = (
-                    2 ** attempt
+                    get_intraday_retry_delay(
+                        attempt
+                    )
                 )
-
-
                 print(
-                    f"Alpaca connection issue: "
-                    f"{error}"
+                    f"{ticker}: Alpaca connection "
+                    f"issue on page {page_number}, "
+                    f"attempt {attempt + 1}: {error}"
                 )
-
-
                 print(
-                    f"Retrying in "
-                    f"{wait_seconds}s..."
+                    f"{ticker}: Retrying in "
+                    f"{wait_seconds:.1f}s..."
                 )
+                time.sleep(wait_seconds)
+                continue
 
+            retryable_status = (
+                response.status_code == 429
+                or response.status_code >= 500
+            )
 
-                time.sleep(
-                    wait_seconds
+            if (
+                retryable_status
+                and attempt < (
+                    INTRADAY_MAX_REQUEST_ATTEMPTS
+                    - 1
                 )
+            ):
+                wait_seconds = (
+                    get_intraday_retry_delay(
+                        attempt,
+                        response=response
+                    )
+                )
+                print(
+                    f"{ticker}: Alpaca temporary "
+                    f"API issue "
+                    f"({response.status_code}) on "
+                    f"page {page_number}. Retrying "
+                    f"in {wait_seconds:.1f}s..."
+                )
+                time.sleep(wait_seconds)
+                continue
 
+            response.raise_for_status()
+            break
 
         if response is None:
-
             raise RuntimeError(
                 "No response from Alpaca."
             )
 
-
-        # ======================================
-        # PARSE PAGE
-        # ======================================
-
         data = response.json()
-
-
-        results = data.get(
-            "bars",
-            []
-        )
-
+        results = data.get("bars", [])
 
         print(
-            f"Page {page_number}: "
-            f"{len(results)} "
-            f"30-minute bars returned"
+            f"{ticker}: Page {page_number}: "
+            f"{len(results)} 30-minute bars "
+            "returned"
         )
 
-
-        all_results.extend(
-            results
-        )
-
-
-        # ======================================
-        # NEXT PAGE
-        # ======================================
-
+        all_results.extend(results)
         page_token = data.get(
             "next_page_token"
         )
 
-
         if not page_token:
-
+            clear_intraday_checkpoint(
+                ticker
+            )
             break
 
-
+        save_intraday_checkpoint(
+            ticker,
+            start_time,
+            end_time,
+            page_token,
+            page_number,
+            all_results
+        )
+        time.sleep(
+            INTRADAY_PAGE_DELAY_SECONDS
+        )
         page_number += 1
 
+    return all_results
 
-    # ==========================================
-    # VALIDATE DATA
-    # ==========================================
+def get_intraday_bars(
+    ticker,
+    calendar_days=PROFILE_LOOKBACK_CALENDAR_DAYS
+):
+    """
+    Fetch 30-minute historical stock bars from Alpaca SIP.
+
+    Expired caches may seed an incremental refresh, but are never
+    returned as current unless the refresh request completes.
+    """
+
+    delayed_end = (
+        datetime.now(timezone.utc)
+        - timedelta(minutes=20)
+    )
+    end_time = delayed_end.replace(
+        minute=(delayed_end.minute // 30) * 30,
+        second=0,
+        microsecond=0
+    )
+    requested_start_time = (
+        end_time
+        - timedelta(days=calendar_days)
+    )
+    download_start = requested_start_time
+    download_end = end_time
+
+    cached_df = load_intraday_cache(
+        ticker,
+        allow_expired=True
+    )
+    cached_df_for_merge = None
+    cache_covers_start = False
+    cache_expired = False
+    requested_start_for_save = (
+        requested_start_time
+    )
+
+    if cached_df is not None:
+        cache_datetimes = pd.to_datetime(
+            cached_df["datetime"],
+            utc=True,
+            errors="coerce"
+        ).dropna()
+
+        if not cache_datetimes.empty:
+            cached_df_for_merge = cached_df
+            cache_expired = bool(
+                cached_df.attrs.get(
+                    "intraday_cache_expired",
+                    False
+                )
+            )
+
+            requested_cache_start = pd.to_datetime(
+                cached_df.attrs.get(
+                    "requested_start_utc"
+                ),
+                utc=True,
+                errors="coerce"
+            )
+
+            if not pd.isna(
+                requested_cache_start
+            ):
+                requested_start_for_save = min(
+                    requested_start_time,
+                    requested_cache_start.to_pydatetime()
+                )
+            actual_cache_start = (
+                cache_datetimes.min()
+            )
+            cache_coverage_start = (
+                requested_cache_start
+                if not pd.isna(
+                    requested_cache_start
+                )
+                else actual_cache_start
+            )
+            coverage_tolerance = timedelta(
+                days=(
+                    TARGET_VALIDATION_COVERAGE_TOLERANCE_DAYS
+                )
+            )
+            cache_covers_start = (
+                cache_coverage_start
+                <= (
+                    requested_start_time
+                    + coverage_tolerance
+                )
+            )
+
+            if (
+                cache_covers_start
+                and not cache_expired
+            ):
+                return cached_df
+
+            if (
+                cache_covers_start
+                and cache_expired
+            ):
+                download_start = max(
+                    requested_start_time,
+                    cache_datetimes.max().to_pydatetime()
+                    - timedelta(
+                        hours=(
+                            INTRADAY_REFRESH_OVERLAP_HOURS
+                        )
+                    )
+                )
+                print(
+                    f"{ticker}: Refreshing only the "
+                    "missing recent intraday tail"
+                )
+
+            elif not cache_expired:
+                download_end = min(
+                    end_time,
+                    actual_cache_start.to_pydatetime()
+                    - timedelta(microseconds=1)
+                )
+                print(
+                    f"{ticker}: Intraday cache does "
+                    "not cover requested "
+                    f"{calendar_days}-day history; "
+                    "downloading older bars"
+                )
+
+                if (
+                    requested_start_time
+                    >= download_end
+                ):
+                    return cached_df
+
+            else:
+                print(
+                    f"{ticker}: Expired cache also "
+                    "lacks requested historical "
+                    "coverage; refreshing the full "
+                    "requested window"
+                )
+
+    if (
+        not ALPACA_API_KEY
+        or not ALPACA_SECRET_KEY
+    ):
+        raise RuntimeError(
+            "Alpaca API credentials "
+            "not found in .env"
+        )
+
+    all_results = download_intraday_window(
+        ticker,
+        download_start,
+        download_end,
+        get_intraday_http_session()
+    )
 
     if not all_results:
+        if cached_df_for_merge is not None:
+            if not (
+                cache_expired
+                and cache_covers_start
+            ):
+                save_intraday_cache(
+                    ticker,
+                    cached_df_for_merge,
+                    requested_start_utc=(
+                        requested_start_for_save
+                    )
+                )
+            return cached_df_for_merge
 
         return None
 
-
     print(
-        f"Total 30-minute bars: "
+        f"{ticker}: Total 30-minute bars: "
         f"{len(all_results)}"
     )
 
-
-    df = pd.DataFrame(
-        all_results
-    )
-
-
-    # ==========================================
-    # STANDARDIZE COLUMN NAMES
-    # ==========================================
-
+    df = pd.DataFrame(all_results)
     df = df.rename(
         columns={
             "o": "open",
@@ -572,7 +937,6 @@ def get_intraday_bars(
         }
     )
 
-
     required_columns = [
         "open",
         "high",
@@ -582,39 +946,16 @@ def get_intraday_bars(
         "timestamp"
     ]
 
-
     for column in required_columns:
-
         if column not in df.columns:
-
             raise RuntimeError(
                 f"Missing Alpaca column: "
                 f"{column}"
             )
 
-
-    # ==========================================
-    # REMOVE POSSIBLE PAGE DUPLICATES
-    # ==========================================
-
-    df = (
-        df.drop_duplicates(
-            subset=[
-                "timestamp"
-            ]
-        )
+    df = df.drop_duplicates(
+        subset=["timestamp"]
     )
-
-
-    # ==========================================
-    # UTC -> NEW YORK TIME
-    # ==========================================
-
-    # Alpaca timestamps are RFC-3339 strings,
-    # not Massive millisecond timestamps.
-    #
-    # Therefore DO NOT use unit="ms" here.
-
     df["datetime"] = (
         pd.to_datetime(
             df["timestamp"],
@@ -625,26 +966,31 @@ def get_intraday_bars(
         )
     )
 
-    df = (
-        df.sort_values(
-            "datetime"
+    if cached_df_for_merge is not None:
+        df = pd.concat(
+            [cached_df_for_merge, df],
+            ignore_index=True,
+            sort=False
         )
-        .reset_index(
-            drop=True
+        df = df.drop_duplicates(
+            subset=["timestamp"],
+            keep="last"
         )
-    )
 
-    # ==========================================
-    # CACHE SUCCESSFUL DOWNLOAD
-    # ==========================================
+    df = (
+        df.sort_values("datetime")
+        .reset_index(drop=True)
+    )
 
     save_intraday_cache(
         ticker,
-        df
+        df,
+        requested_start_utc=(
+            requested_start_for_save
+        )
     )
 
     return df
-
 
 # ==========================================
 # REGULAR MARKET HOURS
@@ -1571,7 +1917,10 @@ def collect_volume_levels(
 
         bin_width = (
             profile_range
-            / PROFILE_BINS
+            / profile.get(
+                "bin_count",
+                PROFILE_BINS
+            )
         )
 
 
@@ -1696,7 +2045,9 @@ def collect_volume_levels(
 def cluster_volume_levels(
     levels,
     current_price,
-    tolerance_pct=CONFLUENCE_TOLERANCE_PCT
+    tolerance_pct=CONFLUENCE_TOLERANCE_PCT,
+    max_clusters=MAX_CONFLUENCE_CLUSTERS,
+    include_single_timeframe=False
 ):
     """
     Group nearby volume-profile levels
@@ -1794,7 +2145,10 @@ def cluster_volume_levels(
         # True confluence must come from
         # at least two different timeframes.
 
-        if len(cluster_timeframes) < 2:
+        if (
+                len(cluster_timeframes) < 2
+                and not include_single_timeframe
+        ):
 
             continue
 
@@ -2011,8 +2365,11 @@ def cluster_volume_levels(
     )
 
 
+    if max_clusters is None:
+        return results
+
     return results[
-        :MAX_CONFLUENCE_CLUSTERS
+        :max_clusters
     ]
 
 
@@ -2581,6 +2938,358 @@ def get_nearest_volume_zones(
         "nearest_below":
             nearest_below
     }
+
+
+def calculate_adaptive_profile_bins(
+    hourly,
+    session_count,
+    reference_bin_width
+):
+    """
+    Preserve approximately the 120-session
+    profile's dollar resolution when a deeper
+    validation profile spans a wider range.
+    """
+
+    selected = get_last_sessions(
+        hourly,
+        session_count
+    )
+
+    if selected is None or selected.empty:
+        return PROFILE_BINS
+
+    try:
+        reference_bin_width = float(
+            reference_bin_width
+        )
+
+    except (
+        TypeError,
+        ValueError
+    ):
+        reference_bin_width = 0
+
+    if reference_bin_width <= 0:
+        return PROFILE_BINS
+
+    price_range = (
+        float(selected["high"].max())
+        - float(selected["low"].min())
+    )
+
+    desired_bins = int(
+        np.ceil(
+            price_range
+            / reference_bin_width
+        )
+    )
+
+    return max(
+        PROFILE_BINS,
+        min(
+            desired_bins,
+            TARGET_VALIDATION_MAX_BINS
+        )
+    )
+
+
+def build_target_validation_context_from_hourly(
+    hourly,
+    base_volume_result,
+    max_sessions=
+        TARGET_VALIDATION_MAX_SESSIONS
+):
+    """
+    Build validation-only 252-session and deeper
+    profiles without changing the base profiles
+    used for entry selection or scoring.
+    """
+
+    if hourly is None or hourly.empty:
+        return {
+            "status": "INSUFFICIENT",
+            "reason": "NO_EXTENDED_HOURLY_BARS",
+            "profiles": {},
+            "validation_clusters": []
+        }
+
+    session_dates = sorted(
+        set(
+            hourly["session_date"]
+        )
+    )
+
+    sessions_available = len(
+        session_dates
+    )
+
+    sessions_used = min(
+        sessions_available,
+        max_sessions
+    )
+
+    base_profiles = base_volume_result.get(
+        "profiles",
+        {}
+    ) or {}
+
+    base_120 = (
+        base_profiles.get("120d")
+        or base_profiles.get("120D")
+        or {}
+    )
+
+    try:
+        reference_bin_width = (
+            (
+                float(base_120["profile_high"])
+                - float(base_120["profile_low"])
+            )
+            / PROFILE_BINS
+        )
+
+    except (
+        KeyError,
+        TypeError,
+        ValueError,
+        ZeroDivisionError
+    ):
+        reference_bin_width = None
+
+    requested_periods = [
+        period
+        for period
+        in TARGET_VALIDATION_PROFILE_PERIODS
+        if (
+            period <= sessions_used
+            and period > max(PROFILE_PERIODS)
+        )
+    ]
+
+    if (
+            sessions_used > max(PROFILE_PERIODS)
+            and sessions_used
+            not in requested_periods
+    ):
+        requested_periods.append(
+            sessions_used
+        )
+
+    requested_periods = sorted(
+        set(requested_periods)
+    )
+
+    extended_profiles = {}
+
+    for period in requested_periods:
+        bin_count = (
+            calculate_adaptive_profile_bins(
+                hourly,
+                period,
+                reference_bin_width
+            )
+        )
+
+        profile = build_volume_profile(
+            hourly,
+            session_count=period,
+            bin_count=bin_count
+        )
+
+        if profile is None:
+            continue
+
+        profile[
+            "validation_only"
+        ] = True
+
+        profile[
+            "bin_count"
+        ] = bin_count
+
+        extended_profiles[
+            f"{period}d"
+        ] = profile
+
+    if not extended_profiles:
+        return {
+            "status": "INSUFFICIENT",
+            "reason":
+                "NO_SESSIONS_BEYOND_BASE_PROFILE",
+            "sessions_requested": max_sessions,
+            "sessions_available": sessions_available,
+            "sessions_used": sessions_used,
+            "earliest_session": (
+                str(session_dates[0])
+                if session_dates
+                else None
+            ),
+            "latest_session": (
+                str(session_dates[-1])
+                if session_dates
+                else None
+            ),
+            "profiles": {},
+            "validation_clusters": []
+        }
+
+    validation_profiles = dict(
+        base_profiles
+    )
+
+    validation_profiles.update(
+        extended_profiles
+    )
+
+    validation_levels = collect_volume_levels(
+        validation_profiles
+    )
+
+    current_price = float(
+        hourly.iloc[-1]["close"]
+    )
+
+    validation_clusters = cluster_volume_levels(
+        validation_levels,
+        current_price,
+        max_clusters=None,
+        include_single_timeframe=True
+    )
+
+    valid_profiles = [
+        profile
+        for profile
+        in validation_profiles.values()
+        if (
+            profile
+            and profile.get("profile_low")
+            is not None
+            and profile.get("profile_high")
+            is not None
+        )
+    ]
+
+    profile_low = (
+        min(
+            float(profile["profile_low"])
+            for profile in valid_profiles
+        )
+        if valid_profiles
+        else None
+    )
+
+    profile_high = (
+        max(
+            float(profile["profile_high"])
+            for profile in valid_profiles
+        )
+        if valid_profiles
+        else None
+    )
+
+    return {
+        "status": "AVAILABLE",
+        "reason": None,
+        "sessions_requested": max_sessions,
+        "sessions_available": sessions_available,
+        "sessions_used": sessions_used,
+        "earliest_session": str(
+            session_dates[-sessions_used]
+        ),
+        "latest_session": str(
+            session_dates[-1]
+        ),
+        "profile_low": profile_low,
+        "profile_high": profile_high,
+        "profiles": extended_profiles,
+        "validation_clusters":
+            validation_clusters
+    }
+
+
+def build_target_validation_context(
+    ticker,
+    base_volume_result,
+    calendar_days=
+        TARGET_VALIDATION_LOOKBACK_CALENDAR_DAYS,
+    max_sessions=
+        TARGET_VALIDATION_MAX_SESSIONS
+):
+    """
+    Load bounded deeper intraday history and build
+    a validation-only context for uncovered target
+    paths.
+    """
+
+    raw = get_intraday_bars(
+        ticker,
+        calendar_days=calendar_days
+    )
+
+    if raw is None:
+        return {
+            "status": "INSUFFICIENT",
+            "reason": "NO_EXTENDED_INTRADAY_BARS",
+            "calendar_days_requested":
+                calendar_days,
+            "profiles": {},
+            "validation_clusters": []
+        }
+
+    regular = filter_regular_session(
+        raw
+    )
+
+    if regular is None or regular.empty:
+        return {
+            "status": "INSUFFICIENT",
+            "reason": "NO_EXTENDED_REGULAR_SESSION_BARS",
+            "calendar_days_requested":
+                calendar_days,
+            "profiles": {},
+            "validation_clusters": []
+        }
+
+    hourly = build_hourly_bars(
+        regular
+    )
+
+    latest_session = str(
+        regular["session_date"].max()
+    )
+
+    expected_session = str(
+        base_volume_result.get(
+            "latest_session_date"
+        )
+    )
+
+    if latest_session != expected_session:
+        return {
+            "status": "REJECTED",
+            "reason": "EXTENDED_SESSION_MISMATCH",
+            "expected_session": expected_session,
+            "actual_session": latest_session,
+            "calendar_days_requested":
+                calendar_days,
+            "profiles": {},
+            "validation_clusters": []
+        }
+
+    result = (
+        build_target_validation_context_from_hourly(
+            hourly,
+            base_volume_result,
+            max_sessions=max_sessions
+        )
+    )
+
+    result[
+        "calendar_days_requested"
+    ] = calendar_days
+
+    return result
 
 # ==========================================
 # MULTI-TIMEFRAME PROFILE
