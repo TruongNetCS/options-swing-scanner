@@ -125,6 +125,11 @@ from market_data import (
     validate_daily_session_alignment
 )
 
+from market_regime import (
+    build_market_regime,
+    calculate_market_regime_adjustment
+)
+
 from reporting import (
     build_candidate_actionability,
     build_entry_lifecycle,
@@ -231,10 +236,41 @@ def format_report_value(
         return str(value)
 
 
+def describe_market_regime_alignment(
+    trade_direction,
+    regime_result
+):
+    if (
+        not isinstance(regime_result, dict)
+        or regime_result.get("status")
+        != "AVAILABLE"
+    ):
+        return "UNAVAILABLE"
+
+    direction = str(
+        trade_direction or ""
+    ).upper()
+    regime = str(
+        regime_result.get("regime") or ""
+    ).upper()
+
+    if (
+        direction not in {"BULLISH", "BEARISH"}
+        or regime not in {"BULLISH", "BEARISH"}
+    ):
+        return "NEUTRAL"
+
+    if direction == regime:
+        return "ALIGNED"
+
+    return "OPPOSED"
+
+
 def write_trade_report(
     final_candidates,
     integrity_summary=None,
-    lifecycle_updates=None
+    lifecycle_updates=None,
+    market_regime_result=None
 ):
     """
     Create a clean human-readable report
@@ -298,8 +334,66 @@ def write_trade_report(
             f"{len(report_deferred_candidates)}\n"
         )
 
+        report_regime = (
+            market_regime_result
+            or {}
+        )
+        report_regime_volatility = (
+            report_regime.get(
+                "volatility",
+                {}
+            )
+        )
+        report_regime_votes = ", ".join(
+            f"{symbol}={details.get('vote', 'N/A')}"
+            for symbol, details in (
+                report_regime.get(
+                    "benchmarks",
+                    {}
+                ).items()
+            )
+        )
+
+        report.write("\nMARKET REGIME\n")
+        report.write("-" * 40 + "\n")
         report.write(
-            "=" * 88
+            "Status: "
+            f"{report_regime.get('status', 'UNAVAILABLE')} | "
+            "Regime "
+            f"{report_regime.get('regime', 'UNKNOWN')} | "
+            "Confidence "
+            f"{report_regime.get('confidence', 'NONE')}\n"
+        )
+        report.write(
+            "Session: "
+            f"{report_regime.get('as_of_session') or 'N/A'} | "
+            "Ruleset v"
+            f"{report_regime.get('ruleset_version', 'N/A')} | "
+            "Source "
+            f"{report_regime.get('source', 'N/A')}\n"
+        )
+        report.write(
+            "Benchmark Votes: "
+            f"{report_regime_votes or 'UNAVAILABLE'}\n"
+        )
+        report.write(
+            "SPY Volatility: "
+            f"{report_regime_volatility.get('context', 'UNKNOWN')} | "
+            "ATR "
+            f"{format_report_value(report_regime_volatility.get('atr_pct'))}% | "
+            "Percentile "
+            f"{format_report_value(report_regime_volatility.get('atr_percentile'), decimals=1)}\n"
+        )
+
+        if report_regime.get("reason"):
+            report.write(
+                "Reason: "
+                f"{report_regime.get('reason')}\n"
+            )
+
+        report.write(
+            "\n"
+            + "=" * 88
             + "\n\n"
         )
 
@@ -784,6 +878,25 @@ def write_trade_report(
                 f"{stock.get('volume_adjustment', 0):+d}\n"
             )
 
+            candidate_regime = (
+                stock.get("market_regime")
+                or {}
+            )
+
+            report.write(
+                "Market Regime: "
+                f"{candidate_regime.get('regime', 'UNKNOWN')} | "
+                "Confidence "
+                f"{candidate_regime.get('confidence', 'NONE')} | "
+                "Alignment "
+                f"{describe_market_regime_alignment(stock.get('trend'), candidate_regime)}\n"
+            )
+
+            report.write(
+                "Market Regime Adjustment: "
+                f"{stock.get('market_regime_adjustment', 0):+d}\n"
+            )
+
             report.write(
                 f"Trade Quality Score: "
                 f"{format_report_value(stock.get('trade_quality'), decimals=1)}/100\n"
@@ -812,6 +925,8 @@ def write_trade_report(
                 f"{score_diagnostics.get('technical_before_final_bounds', 'N/A')} | "
                 "Catalyst-Adjusted "
                 f"{score_diagnostics.get('catalyst_adjusted_raw', 'N/A')} | "
+                "Trade Quality Before Regime "
+                f"{format_report_value(score_diagnostics.get('trade_quality_before_regime'))} | "
                 "Trade Quality "
                 f"{format_report_value(score_diagnostics.get('trade_quality_raw'))}\n"
             )
@@ -2308,9 +2423,11 @@ def calculate_trade_quality(stock):
 
     if option_score is None:
         stock["volume_adjustment"] = 0
+        stock["market_regime_adjustment"] = 0
         return {
             "trade_quality": None,
             "raw_trade_quality": None,
+            "pre_regime_trade_quality": None,
             "score_cap_applied": False,
             "score_components": {
                 "stock_setup_weighted":
@@ -2319,7 +2436,8 @@ def calculate_trade_quality(stock):
                 "risk_quality_weighted":
                     round(risk_score * 0.15, 2),
                 "earnings_penalty": earnings_penalty,
-                "volume_adjustment": None
+                "volume_adjustment": None,
+                "market_regime_adjustment": None
             },
             "risk_score": risk_score,
             "option_score": None,
@@ -2351,6 +2469,29 @@ def calculate_trade_quality(stock):
     stock[
         "volume_adjustment"
     ] = volume_adjustment
+
+    pre_regime_trade_quality = (
+        trade_quality
+    )
+
+    # ==========================================
+    # MARKET REGIME ADJUSTMENT
+    # ==========================================
+
+    market_regime_adjustment = (
+        calculate_market_regime_adjustment(
+            stock.get("trend"),
+            stock.get("market_regime")
+        )
+    )
+
+    trade_quality += (
+        market_regime_adjustment
+    )
+
+    stock[
+        "market_regime_adjustment"
+    ] = market_regime_adjustment
 
     raw_trade_quality = trade_quality
 
@@ -2397,6 +2538,12 @@ def calculate_trade_quality(stock):
         "raw_trade_quality":
             round(raw_trade_quality, 2),
 
+        "pre_regime_trade_quality":
+            round(
+                pre_regime_trade_quality,
+                2
+            ),
+
         "score_cap_applied": (
             raw_trade_quality < 0
             or raw_trade_quality > 100
@@ -2412,7 +2559,9 @@ def calculate_trade_quality(stock):
             "earnings_penalty":
                 earnings_penalty,
             "volume_adjustment":
-                volume_adjustment
+                volume_adjustment,
+            "market_regime_adjustment":
+                market_regime_adjustment
         },
 
         "risk_score":
@@ -2659,6 +2808,126 @@ print(
 )
 
 print("SPY benchmark loaded.")
+print()
+
+
+# ==========================================
+# MARKET REGIME
+# ==========================================
+
+print(
+    "Loading market regime confirmation "
+    "data..."
+)
+
+market_regime_frames = {
+    "SPY": spy_df
+}
+market_regime_load_errors = {}
+
+for benchmark_symbol in ("QQQ", "IWM"):
+
+    try:
+        benchmark_df = get_daily_bars(
+            benchmark_symbol
+        )
+
+        if benchmark_df is None:
+            market_regime_load_errors[
+                benchmark_symbol
+            ] = "DAILY_DATA_UNAVAILABLE"
+            continue
+
+        benchmark_alignment = (
+            validate_daily_session_alignment(
+                benchmark_df,
+                spy_df
+            )
+        )
+
+        if (
+            benchmark_alignment.get("status")
+            != "ALIGNED"
+        ):
+            market_regime_load_errors[
+                benchmark_symbol
+            ] = (
+                benchmark_alignment.get("reason")
+                or "DAILY_SESSION_ALIGNMENT_FAILED"
+            )
+            continue
+
+        market_regime_frames[
+            benchmark_symbol
+        ] = add_indicators(
+            benchmark_df
+        )
+
+    except Exception as regime_error:
+        market_regime_load_errors[
+            benchmark_symbol
+        ] = (
+            "DAILY_PIPELINE_ERROR:"
+            f"{type(regime_error).__name__}"
+        )
+
+market_regime = build_market_regime(
+    market_regime_frames,
+    expected_session=spy_session_date
+)
+
+if market_regime_load_errors:
+    market_regime.setdefault(
+        "details",
+        {}
+    )["benchmark_load_errors"] = (
+        market_regime_load_errors
+    )
+
+market_regime_votes = ", ".join(
+    f"{symbol}={details.get('vote', 'N/A')}"
+    for symbol, details in (
+        market_regime.get(
+            "benchmarks",
+            {}
+        ).items()
+    )
+)
+market_regime_volatility = (
+    market_regime.get(
+        "volatility",
+        {}
+    )
+)
+
+print(
+    "Market Regime: "
+    f"{market_regime.get('status', 'UNAVAILABLE')} | "
+    f"{market_regime.get('regime', 'UNKNOWN')} | "
+    "Confidence "
+    f"{market_regime.get('confidence', 'NONE')} | "
+    "Session "
+    f"{market_regime.get('as_of_session') or 'N/A'}"
+)
+print(
+    "Benchmark Votes: "
+    f"{market_regime_votes or 'UNAVAILABLE'}"
+)
+print(
+    "SPY Volatility: "
+    f"{market_regime_volatility.get('context', 'UNKNOWN')} | "
+    "ATR "
+    f"{format_report_value(market_regime_volatility.get('atr_pct'))}% | "
+    "Percentile "
+    f"{format_report_value(market_regime_volatility.get('atr_percentile'), decimals=1)}"
+)
+
+if market_regime.get("reason"):
+    print(
+        "Market Regime Reason: "
+        f"{market_regime.get('reason')}"
+    )
+
 print()
 
 
@@ -3029,6 +3298,8 @@ for ticker in TICKERS:
             "ticker": ticker,
             "market_session_date":
                 stock_session_date,
+            "market_regime":
+                market_regime,
             "daily_integrity":
                 dict(
                     daily_integrity_records[
@@ -4780,6 +5051,9 @@ for stock in final_candidates:
         "raw_trade_quality": quality.get(
             "raw_trade_quality"
         ),
+        "pre_regime_trade_quality": quality.get(
+            "pre_regime_trade_quality"
+        ),
         "score_cap_applied": quality.get(
             "score_cap_applied",
             False
@@ -4818,6 +5092,9 @@ for stock in final_candidates:
         "catalyst_adjusted_raw": (
             stock.get("final_score_diagnostics", {})
             .get("raw_final_score")
+        ),
+        "trade_quality_before_regime": quality.get(
+            "pre_regime_trade_quality"
         ),
         "trade_quality_raw": quality.get(
             "raw_trade_quality"
@@ -5302,6 +5579,22 @@ for number, stock in enumerate(
             f"{stock.get('volume_analysis_skip_reason')}"
         )
 
+    candidate_regime = (
+        stock.get("market_regime")
+        or {}
+    )
+
+    print(
+        "Market Regime: "
+        f"{candidate_regime.get('regime', 'UNKNOWN')} | "
+        "Confidence "
+        f"{candidate_regime.get('confidence', 'NONE')} | "
+        "Alignment "
+        f"{describe_market_regime_alignment(stock.get('trend'), candidate_regime)} | "
+        "Adjustment "
+        f"{stock.get('market_regime_adjustment', 0):+d}"
+    )
+
     print(
         f"Trade Grade: "
         f"{stock['trade_grade']}"
@@ -5336,6 +5629,8 @@ for number, stock in enumerate(
         f"{score_diagnostics.get('technical_before_final_bounds', 'N/A')} | "
         "Catalyst-Adjusted "
         f"{score_diagnostics.get('catalyst_adjusted_raw', 'N/A')} | "
+        "Trade Quality Before Regime "
+        f"{format_report_value(score_diagnostics.get('trade_quality_before_regime'))} | "
         "Trade Quality "
         f"{format_report_value(score_diagnostics.get('trade_quality_raw'))}"
     )
@@ -5974,7 +6269,9 @@ try:
         final_candidates,
         integrity_summary=
             scan_integrity_summary,
-        lifecycle_updates=plan_updates
+        lifecycle_updates=plan_updates,
+        market_regime_result=
+            market_regime
     )
 except (OSError, UnicodeError) as report_error:
     print(

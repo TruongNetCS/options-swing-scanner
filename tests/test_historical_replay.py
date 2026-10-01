@@ -75,6 +75,24 @@ class HistoricalReplayTests(unittest.TestCase):
             "entry_range_low": 99,
             "entry_range_high": 100,
             "catalyst_analysis": {"catalyst_score": 65},
+            "market_regime": {
+                "status": "AVAILABLE",
+                "regime": "BULLISH",
+                "confidence": "HIGH",
+                "regime_score": 4,
+                "as_of_session": "2026-09-01",
+                "ruleset_version": 1,
+                "volatility": {
+                    "context": "NORMAL",
+                    "atr_percentile": 50.0
+                },
+                "benchmarks": {
+                    "SPY": {"vote": "BULLISH"},
+                    "QQQ": {"vote": "BULLISH"},
+                    "IWM": {"vote": "BULLISH"}
+                }
+            },
+            "market_regime_adjustment": 3,
             "data_integrity": {"status": "PASS"},
             "actionability": {"status": "WATCH"}
         })
@@ -90,6 +108,12 @@ class HistoricalReplayTests(unittest.TestCase):
         record = build_validation_signal(stock)
         self.assertEqual(record["plan_id"], "plan-1")
         self.assertEqual(record["catalyst_score"], 65)
+        self.assertEqual(record["market_regime"], "BULLISH")
+        self.assertEqual(record["market_regime_adjustment"], 3)
+        self.assertEqual(
+            record["market_regime_benchmarks"]["SPY"],
+            "BULLISH"
+        )
 
     def test_saved_entry_range_is_reached_on_later_bar(self):
         saved = signal()

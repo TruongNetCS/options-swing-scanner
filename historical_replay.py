@@ -453,6 +453,18 @@ def build_validation_signal(stock, scan_as_of_utc=None):
 
     lifecycle = stock.get("entry_lifecycle", {}) or {}
     catalyst = stock.get("catalyst_analysis", {}) or {}
+    market_regime = stock.get(
+        "market_regime",
+        {}
+    ) or {}
+    regime_benchmarks = market_regime.get(
+        "benchmarks",
+        {}
+    ) or {}
+    regime_volatility = market_regime.get(
+        "volatility",
+        {}
+    ) or {}
     scan_as_of_utc = scan_as_of_utc or datetime.now(timezone.utc)
 
     if isinstance(scan_as_of_utc, datetime):
@@ -488,6 +500,42 @@ def build_validation_signal(stock, scan_as_of_utc=None):
         "catalyst_score": catalyst.get("catalyst_score"),
         "final_score": stock.get("final_score"),
         "trade_quality": stock.get("trade_quality"),
+        "market_regime_status":
+            market_regime.get("status"),
+        "market_regime":
+            market_regime.get("regime"),
+        "market_regime_confidence":
+            market_regime.get("confidence"),
+        "market_regime_score":
+            market_regime.get("regime_score"),
+        "market_regime_adjustment":
+            stock.get(
+                "market_regime_adjustment",
+                0
+            ),
+        "market_regime_as_of_session":
+            market_regime.get("as_of_session"),
+        "market_regime_ruleset_version":
+            market_regime.get(
+                "ruleset_version"
+            ),
+        "market_volatility_context":
+            regime_volatility.get("context"),
+        "market_volatility_atr_pct":
+            regime_volatility.get("atr_pct"),
+        "market_volatility_percentile":
+            regime_volatility.get(
+                "atr_percentile"
+            ),
+        "market_regime_benchmarks": {
+            symbol: (
+                benchmark.get("vote")
+                if isinstance(benchmark, dict)
+                else None
+            )
+            for symbol, benchmark
+            in regime_benchmarks.items()
+        },
         "score_diagnostics": stock.get("score_diagnostics", {}),
         "integrity_status": (
             stock.get("data_integrity", {}) or {}

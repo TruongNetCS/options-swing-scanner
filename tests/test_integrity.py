@@ -117,8 +117,65 @@ class IntegritySummaryTests(
             },
             "volume_analysis": {
                 "volume_score": 70
-            }
+            },
+            "market_regime": {
+                "status": "AVAILABLE",
+                "reason": None,
+                "as_of_session": "2026-09-02",
+                "regime": "BULLISH",
+                "confidence": "HIGH",
+                "ruleset_version": 1
+            },
+            "market_regime_adjustment": 3
         }
+
+    def test_unavailable_market_regime_degrades_without_scoring(self):
+        candidate = self.candidate()
+        candidate["market_regime"] = {
+            "status": "UNAVAILABLE",
+            "reason": "REGIME_BENCHMARK_MISSING",
+            "as_of_session": None,
+            "regime": "UNKNOWN",
+            "confidence": "NONE",
+            "ruleset_version": 1
+        }
+        candidate["market_regime_adjustment"] = 0
+
+        integrity = build_candidate_integrity(
+            candidate
+        )
+
+        self.assertEqual(
+            integrity["components"][
+                "market_regime"
+            ]["status"],
+            "DEGRADED"
+        )
+        self.assertFalse(
+            integrity["components"][
+                "market_regime"
+            ]["used_in_scoring"]
+        )
+        self.assertFalse(
+            integrity["stale_data_used"]
+        )
+
+    def test_mismatched_market_regime_cannot_affect_score(self):
+        candidate = self.candidate()
+        candidate["market_regime"][
+            "as_of_session"
+        ] = "2026-09-01"
+
+        integrity = build_candidate_integrity(
+            candidate
+        )
+
+        self.assertEqual(integrity["status"], "FAIL")
+        self.assertTrue(integrity["stale_data_used"])
+        self.assertIn(
+            "NONFRESH_MARKET_REGIME_USED",
+            integrity["reason_codes"]
+        )
 
     def test_all_verified_components_pass(
         self

@@ -3,15 +3,18 @@ from datetime import (
     timezone
 )
 
+import math
 
-INTEGRITY_RULESET_VERSION = 2
+
+INTEGRITY_RULESET_VERSION = 3
 
 INTEGRITY_COMPONENTS = (
     "daily",
     "news",
     "options",
     "earnings",
-    "volume"
+    "volume",
+    "market_regime"
 )
 
 INTEGRITY_STATUSES = (
@@ -584,6 +587,135 @@ def evaluate_volume_integrity(
     )
 
 
+def evaluate_market_regime_integrity(
+    stock
+):
+    evidence = stock.get(
+        "market_regime",
+        {}
+    ) or {}
+    regime_status = evidence.get(
+        "status"
+    )
+    expected_session = (
+        stock.get("daily_integrity", {})
+        or {}
+    ).get(
+        "expected_session"
+    ) or stock.get(
+        "market_session_date"
+    )
+    actual_session = evidence.get(
+        "as_of_session"
+    )
+    adjustment_value = stock.get(
+        "market_regime_adjustment",
+        0
+    )
+
+    try:
+        adjustment = float(
+            adjustment_value
+        )
+    except (TypeError, ValueError):
+        adjustment = float("nan")
+
+    adjustment_valid = (
+        math.isfinite(adjustment)
+        and abs(adjustment) <= 3
+    )
+    adjustment_applied = (
+        adjustment_valid
+        and adjustment != 0
+    )
+    session_aligned = (
+        expected_session is not None
+        and actual_session is not None
+        and str(expected_session)
+        == str(actual_session)
+    )
+
+    if (
+        regime_status != "AVAILABLE"
+        and adjustment_applied
+    ):
+        status = "FAIL"
+        reason_code = (
+            "NONFRESH_MARKET_REGIME_USED"
+        )
+        stale_data_used = True
+
+    elif (
+        regime_status == "AVAILABLE"
+        and not adjustment_valid
+    ):
+        status = "FAIL"
+        reason_code = (
+            "INVALID_MARKET_REGIME_ADJUSTMENT"
+        )
+        stale_data_used = True
+
+    elif (
+        regime_status == "AVAILABLE"
+        and not session_aligned
+        and adjustment_applied
+    ):
+        status = "FAIL"
+        reason_code = (
+            "NONFRESH_MARKET_REGIME_USED"
+        )
+        stale_data_used = True
+
+    elif regime_status != "AVAILABLE":
+        status = "DEGRADED"
+        reason_code = (
+            evidence.get("reason")
+            or "MARKET_REGIME_UNAVAILABLE"
+        )
+        stale_data_used = False
+
+    elif not session_aligned:
+        status = "DEGRADED"
+        reason_code = (
+            "REGIME_SESSION_MISMATCH"
+        )
+        stale_data_used = False
+
+    else:
+        status = "PASS"
+        reason_code = None
+        stale_data_used = False
+
+    details = dict(evidence)
+    details.update({
+        "expected_session": (
+            str(expected_session)
+            if expected_session is not None
+            else None
+        ),
+        "actual_session": actual_session,
+        "adjustment": (
+            adjustment
+            if adjustment_valid
+            else adjustment_value
+        ),
+        "adjustment_applied":
+            adjustment_applied
+    })
+
+    return build_component(
+        status,
+        reason_code=reason_code,
+        used_in_scoring=(
+            regime_status == "AVAILABLE"
+            and session_aligned
+            and adjustment_valid
+        ),
+        stale_data_used=stale_data_used,
+        details=details
+    )
+
+
 def build_candidate_integrity(
     stock
 ):
@@ -608,6 +740,11 @@ def build_candidate_integrity(
         ),
         "volume": evaluate_volume_integrity(
             stock
+        ),
+        "market_regime": (
+            evaluate_market_regime_integrity(
+                stock
+            )
         )
     }
 
