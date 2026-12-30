@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 
 from datetime import date, datetime
 
@@ -224,6 +225,15 @@ def build_candidate_actionability(stock):
             else "EARNINGS_IMMINENT"
         )
         next_step = "Wait until the earnings event risk is resolved."
+    elif earnings_reason in {
+        "EARNINGS_DATE_UNCONFIRMED", "EARNINGS_CALENDAR_STALE",
+        "EARNINGS_CALENDAR_UNAVAILABLE", "EARNINGS_INTEGRITY_UNVERIFIED"
+    }:
+        status = "WAIT_FOR_EARNINGS_DATA"
+        reason = earnings_reason
+        next_step = (
+            "Confirm the earnings date before treating the setup as complete."
+        )
     elif lifecycle_status in {"INVALID", "FAILED", "EXPIRED"}:
         status = "REBUILD_PLAN"
         reason = f"ENTRY_PLAN_{lifecycle_status}"
@@ -236,12 +246,6 @@ def build_candidate_actionability(stock):
         status = "REBUILD_PLAN"
         reason = "TARGET_GEOMETRY_INVALID"
         next_step = "Recalculate entry, risk, and targets before review."
-    elif prior_plan_lifecycle.get("status") == "ENTRY_RANGE_REACHED":
-        status = "RECHECK_REQUIRED"
-        reason = "PRIOR_PLAN_ENTRY_RANGE_REACHED"
-        next_step = (
-            "Refresh the entry plan and option chain before review."
-        )
     elif option_incomplete:
         status = "WAIT_FOR_OPTION_DATA"
         reason = (
@@ -252,11 +256,11 @@ def build_candidate_actionability(stock):
         next_step = (
             "Rerun after current option liquidity data is available."
         )
-    elif earnings_reason == "EARNINGS_DATE_UNCONFIRMED":
-        status = "WAIT_FOR_EARNINGS_DATA"
-        reason = "EARNINGS_DATE_UNCONFIRMED"
+    elif prior_plan_lifecycle.get("status") == "ENTRY_RANGE_REACHED":
+        status = "RECHECK_REQUIRED"
+        reason = "PRIOR_PLAN_ENTRY_RANGE_REACHED"
         next_step = (
-            "Confirm the earnings date before treating the setup as complete."
+            "Refresh the entry plan and option chain before review."
         )
     elif lifecycle_status == "ACTIVE":
         status = "RECHECK_REQUIRED"
@@ -331,25 +335,68 @@ def get_candidate_bucket(stock):
 
 
 def format_scan_summary_row(stock):
-    """Render one compact row with score/grade semantics kept aligned."""
+    """Show only final trade quality and the current review action."""
+    try:
+        quality = float(stock.get("trade_quality"))
+    except (TypeError, ValueError):
+        quality = float("nan")
+    quality_text = (
+        f"{quality:.1f}/100 ({get_summary_grade(stock)})"
+        if math.isfinite(quality)
+        else "Not scored"
+    )
 
-    catalyst_score = (
-        stock.get("catalyst_analysis", {}) or {}
-    ).get("catalyst_score")
+    action = stock.get("actionability") or {}
+    status = action.get("status", "UNRANKED")
+    reason = action.get("reason") or ""
+    if status == "WATCH":
+        action_text = reason.replace("_", " ").capitalize() or "Watch; await confirmation"
+    elif status == "RECHECK_REQUIRED":
+        action_text = {
+            "PRIOR_PLAN_ENTRY_RANGE_REACHED": "Recheck: prior entry reached",
+            "PRICE_IN_ENTRY_RANGE": "Recheck: price in entry range"
+        }.get(reason, "Recheck required")
+    else:
+        action_text = {
+            "WAIT_FOR_EARNINGS_DATA": {
+                "EARNINGS_CALENDAR_STALE": "Wait: earnings calendar stale",
+                "EARNINGS_CALENDAR_UNAVAILABLE": "Wait: earnings calendar unavailable",
+            }.get(reason, "Wait: earnings unconfirmed"),
+            "WAIT_FOR_OPTION_DATA": "Wait: option data incomplete",
+            "REBUILD_PLAN": "Rebuild entry plan",
+            "EXCLUDE": "Excluded",
+            "UNRANKED": "Not fully evaluated"
+        }.get(status, status.replace("_", " ").capitalize())
 
-    def score_text(value):
-        return "N/A" if value is None else str(value)
+    top = (stock.get("option_candidates") or [{}])[0]
+    if top.get("option_score_normalized") and not top.get("daily_volume_used_in_score"):
+        action_text += " | Daily option volume unavailable (normalized)"
 
     return (
-        f"{stock['ticker']:6} | "
-        f"{stock['structure']:22} | "
-        "T/C/F: "
-        f"{score_text(stock.get('score'))}/"
-        f"{score_text(catalyst_score)}/"
-        f"{score_text(stock.get('trade_quality'))} | "
-        f"Grade: {get_summary_grade(stock)} | "
-        "Action: "
-        f"{(stock.get('actionability') or {}).get('status', 'UNRANKED')} | "
-        f"${stock['price']:8.2f} | "
-        f"RSI: {stock['rsi']:5.1f}"
+        f"{stock.get('ticker', 'UNKNOWN'):6} | "
+        f"{str(stock.get('trend') or 'UNKNOWN').capitalize():7} | "
+        f"{quality_text} | {action_text}"
     )
+
+
+def build_candidate_summary_lines(candidates):
+    """Use the same concise candidate summary in terminal and saved reports."""
+    ranked = sorted(candidates, key=get_summary_rank_score, reverse=True)
+    final = []
+    deferred = []
+    for stock in ranked:
+        bucket = stock.get("candidate_bucket") or get_candidate_bucket(stock)
+        (final if bucket == "FINAL_OPTIONS" else deferred).append(stock)
+
+    lines = ["CANDIDATE SUMMARY | Final trade-quality score (grade)"]
+    for title, stocks in (
+        ("Final option candidates", final),
+        ("Deferred / incomplete", deferred)
+    ):
+        lines.append(f"{title} ({len(stocks)})")
+        lines.extend(format_scan_summary_row(stock) for stock in stocks)
+    lines.extend([
+        "High scores are not entry signals; fresh confirmation is required.",
+        "Entry levels, earnings risk, and target-path warnings are in the details."
+    ])
+    return lines

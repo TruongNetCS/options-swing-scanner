@@ -65,6 +65,66 @@ def make_base_result(hourly):
 
 
 class ExtendedVolumeProfileTests(unittest.TestCase):
+    def test_volume_only_enters_overlapping_bins(self):
+        # The first bar fixes three $1 bins and contributes 10 to each.
+        for low, high, expected in (
+            (100.00, 100.20, [90, 0, 0]),
+            (100.00, 101.00, [90, 0, 0]),
+            (101.00, 102.00, [0, 90, 0]),
+            (100.75, 101.25, [45, 45, 0]),
+            (100.50, 103.00, [30, 30, 30]),
+            (100.00, 100.00, [90, 0, 0]),
+            (100.50, 100.50, [90, 0, 0]),
+            (101.00, 101.00, [0, 90, 0]),
+            (103.00, 103.00, [0, 0, 90]),
+        ):
+            with self.subTest(low=low, high=high):
+                bars = pd.DataFrame({
+                    "session_date": [datetime(2026, 1, 5).date()] * 2,
+                    "low": [100, low], "high": [103, high],
+                    "close": [102, high], "volume": [30, 90],
+                })
+                result = build_volume_profile(bars, session_count=1, bin_count=3)
+                volumes = result["profile"]["volume"].to_numpy()
+                np.testing.assert_allclose(volumes, np.array(expected) + 10)
+                self.assertAlmostEqual(volumes.sum(), bars["volume"].sum())
+
+    def test_last_session_requires_every_slot_until_official_close(self):
+        for hour, slots in ((16, 13), (13, 7)):
+            times = pd.date_range("2025-11-28 09:30", periods=slots, freq="30min",
+                                  tz="America/New_York")
+            close = times[0].replace(hour=hour, minute=0).to_pydatetime()
+            bars = pd.DataFrame({"datetime": times, "session_date": times.date, "volume": 20,
+                                 "open": 100, "low": 99, "high": 101, "close": 100})
+            check = volume_profile.latest_session_complete
+            self.assertTrue(check(bars, close.date(), close))
+            self.assertFalse(check(bars.iloc[:-1], close.date(), close))
+            self.assertFalse(check(bars.drop(index=2), close.date(), close))
+            self.assertFalse(check(bars.assign(volume=0), close.date(), close))
+
+
+    def test_recent_incomplete_cache_refreshes_before_profile_calculation(self):
+        times = pd.date_range("2025-11-28 09:30", periods=7, freq="30min", tz="America/New_York")
+        close = times[0].replace(hour=13, minute=0).to_pydatetime()
+        bars = pd.DataFrame({"datetime": times, "timestamp": times.astype(str), "volume": 20,
+                             "open": 100, "low": 99, "high": 101, "close": 100})
+        bars.attrs.update(intraday_cache_expired=False, requested_start_utc="2020-01-01T00:00:00Z")
+        last = {"t": times[-1].isoformat(), "o": 100, "h": 101, "l": 99, "c": 100, "v": 20}
+        v = volume_profile
+        with (patch.object(v, "get_market_session_close", return_value=close),
+              patch.object(v, "load_intraday_cache", return_value=bars.iloc[:-1]),
+              patch.object(v, "save_intraday_cache") as save,
+              patch.object(v, "download_intraday_window", side_effect=[[], [last]]) as download,
+              patch.object(v, "get_intraday_http_session"),
+              patch.object(v, "ALPACA_API_KEY", "test"), patch.object(v, "ALPACA_SECRET_KEY", "test"),
+              patch.object(v, "build_hourly_bars") as build):
+            result = v.analyze_volume_profiles("TEST", expected_session=close.date())
+            self.assertFalse(result["session_complete"])
+            build.assert_not_called()
+            save.assert_not_called()
+            repaired = v.get_intraday_bars("TEST", expected_close=close)
+            self.assertTrue(v.latest_session_complete(v.filter_regular_session(repaired), close.date(), close))
+            self.assertEqual(download.call_count, 2)
 
     def test_adaptive_bins_preserve_resolution_with_cap(self):
         hourly = make_hourly_history(300)

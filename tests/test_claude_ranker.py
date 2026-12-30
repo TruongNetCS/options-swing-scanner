@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 
 from unittest.mock import patch
 
@@ -68,11 +69,8 @@ class ClaudeRankerIntegrityTests(unittest.TestCase):
         self.assertGreater(result["raw_final_score"], 100)
         self.assertTrue(result["score_cap_applied"])
 
-    def test_valid_cache_hit_skips_claude(self):
-        cached = valid_result()
-        cached["raw_catalyst_strength"] = "MODERATE"
-
-        stock = {
+    def candidate(self):
+        return {
             "ticker": "MSFT",
             "trend": "BULLISH",
             "structure": "BULLISH PULLBACK",
@@ -88,10 +86,63 @@ class ClaudeRankerIntegrityTests(unittest.TestCase):
             "distance_to_support": 5,
             "ema20_slope": 1,
             "ema50_slope": 1,
-            "news": []
+            "market_session_date": "2026-12-28",
+            "daily_integrity": {"status": "ALIGNED", "expected_session": "2026-12-28",
+                                "actual_session": "2026-12-28", "aligned_session_count": 60},
+            "relative_strength_alignment": {"status": "ALIGNED", "aligned_session_count": 60,
+                                            "last_aligned_session": "2026-12-28"},
+            "news_integrity": {"status": "FRESH"},
+            "news": [{"title": "Microsoft reports earnings", "relevance_type": "DIRECT",
+                      "published_utc": datetime.now(timezone.utc).isoformat()}]
         }
 
+    def test_missing_or_unreliable_data_skips_even_cached_analysis(self):
+        stock = self.candidate()
+        direct = stock["news"][0]
+        indirect = dict(direct, relevance_type="INDIRECT")
+        with patch.object(claude_ranker.client.messages, "create") as send, patch.object(
+                claude_ranker, "load_catalyst_cache") as cache:
+            for change in (
+                {"news": []}, {"news": [indirect, indirect]}, {"news": [dict(direct, title=" ")]},
+                {"news": [dict(direct, published_utc="2026-12-29")]},
+                {"news": [dict(direct, published_utc="2026-12-29T10:00:00")]},
+                {"news": [dict(direct, published_utc="2000-01-01T10:00:00Z")]},
+                {"news_integrity": {"status": "UNAVAILABLE"}}, {"rsi": float("nan")},
+                {"daily_integrity": {}}, {"relative_strength_alignment": {}}
+            ):
+                with self.subTest(change=change):
+                    result = analyze_candidate(stock | change)
+                    self.assertEqual(result["analysis_status"], "UNAVAILABLE")
+                    self.assertEqual(result["claude_attempts"], 0)
+                    self.assertEqual(calculate_final_score(stock, result)["adjustment"], 0)
+            send.assert_not_called()
+            cache.assert_not_called()
+
+    def test_two_distinct_indirect_stories_are_enough(self):
+        stock = self.candidate()
+        story = dict(stock["news"][0], relevance_type="INDIRECT")
+        second = dict(story, title="New AI infrastructure investment includes Microsoft")
+        self.assertEqual(claude_ranker.catalyst_skip_reason(dict(stock, news=[story])),
+                         "INSUFFICIENT_INDIRECT_NEWS")
+        self.assertIsNone(claude_ranker.catalyst_skip_reason(dict(stock, news=[story, second])))
+
+    def test_zero_call_limit_blocks_paid_request_and_repair(self):
+        from scan_controls import scan_controls
+        with (patch("config.CLAUDE_MAX_CALLS", 0), scan_controls(),
+              patch.object(claude_ranker, "load_catalyst_cache", return_value={}),
+              patch.object(claude_ranker.client.messages, "create") as send):
+            for attempt in (0, 1):
+                result = analyze_candidate(self.candidate(), retry_attempt=attempt)
+                self.assertEqual(result["failure_reason"], "CLAUDE_CALL_LIMIT")
+            send.assert_not_called()
+
+    def test_valid_cache_hit_skips_claude(self):
+        from scan_controls import scan_controls
+        cached = valid_result()
+        cached["raw_catalyst_strength"] = "MODERATE"
+        stock = self.candidate()
         with (
+            patch("config.CLAUDE_MAX_CALLS", 0), scan_controls(),
             patch.object(
                 claude_ranker,
                 "build_catalyst_cache_key",

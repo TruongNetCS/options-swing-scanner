@@ -29,7 +29,7 @@ REQUIRED_REGIME_COLUMNS = {
 
 
 def _normalize_session(value):
-    if value is None:
+    if value is None or value is pd.NaT:
         return None
 
     if isinstance(value, datetime):
@@ -39,7 +39,8 @@ def _normalize_session(value):
         return value
 
     try:
-        return pd.Timestamp(value).date()
+        timestamp = pd.Timestamp(value)
+        return None if pd.isna(timestamp) else timestamp.date()
     except (TypeError, ValueError):
         return None
 
@@ -92,6 +93,9 @@ def _prepare_benchmark_frame(
         raise ValueError(
             f"{symbol}:REGIME_BENCHMARK_MISSING"
         )
+
+    if not frame.columns.is_unique:
+        raise ValueError(f"{symbol}:REGIME_COLUMNS_INVALID")
 
     missing_columns = (
         REQUIRED_REGIME_COLUMNS
@@ -335,19 +339,16 @@ def build_market_regime(
         )
 
     if expected_session is None:
-        spy_dates = pd.to_datetime(
-            benchmark_frames["SPY"].get(
-                "date"
-            ),
-            errors="coerce"
-        ).dropna()
-
-        if spy_dates.empty:
+        try:
+            spy_frame = _prepare_benchmark_frame("SPY", benchmark_frames["SPY"])
+        except (TypeError, ValueError, AttributeError) as error:
+            detail = str(error) if isinstance(error, ValueError) else "REGIME_VALUE_INVALID"
+            reason = detail.split(":", 1)[-1].split(":", 1)[0]
             return build_unavailable_market_regime(
-                "REGIME_HISTORY_UNAVAILABLE"
+                reason, details={"validation_error": detail}
             )
 
-        expected_session = spy_dates.max().date()
+        expected_session = spy_frame.iloc[-1]["_regime_session"]
 
     expected = _normalize_session(
         expected_session
@@ -367,8 +368,8 @@ def build_market_regime(
             )
             for symbol in REGIME_BENCHMARK_WEIGHTS
         }
-    except ValueError as error:
-        detail = str(error)
+    except (TypeError, ValueError, AttributeError) as error:
+        detail = str(error) if isinstance(error, ValueError) else "REGIME_VALUE_INVALID"
         reason = (
             detail.split(":", 1)[1]
             if ":" in detail

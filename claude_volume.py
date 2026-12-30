@@ -4,10 +4,13 @@ import hashlib
 
 from pathlib import Path
 
+from scan_controls import record_usage, reserve_claude_call, ClaudeLimitReached
 from claude_usage import (
     extract_token_usage
 )
 
+from claude_checks import volume_skip_reason
+from volume_targets import calculate_entry_range_status
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
@@ -28,7 +31,7 @@ client = Anthropic(
 VOLUME_CACHE_FILE = Path(__file__).with_name(
     "volume_analysis_cache.json"
 )
-VOLUME_CACHE_VERSION = "2026-09-09-v1"
+VOLUME_CACHE_VERSION = "2026-12-29-v2"
 VOLUME_MODEL = "claude-sonnet-5"
 
 
@@ -90,100 +93,75 @@ def build_volume_cache_key(payload):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def validate_volume_result(result, expected_ticker):
-    if not isinstance(result, dict):
-        return False, "response is not a JSON object"
-
-    if str(result.get("ticker", "")).strip().upper() != str(
-        expected_ticker
-    ).strip().upper():
-        return False, "ticker mismatch"
-
-    if result.get("confidence") not in {"HIGH", "MODERATE", "LOW"}:
-        return False, "invalid confidence"
-
-    for field in ("summary", "entry_assessment", "main_volume_risk"):
-        value = result.get(field)
-        if not isinstance(value, str) or len(value.strip()) < 10:
-            return False, f"invalid {field}"
-
-    return True, None
-
-
-def _finalize_volume_result(
-    result,
-    stock,
-    entry_structure,
-    target_structure,
-    token_usage,
-    cache_hit
-):
-    result = dict(result)
-    stop_structure = calculate_stop_structure(stock)
-    scoring = calculate_volume_score(
-        entry_structure,
-        stop_structure,
-        target_structure
-    )
-
-    result.update({
-        "entry_structure": entry_structure,
-        "stop_structure": stop_structure,
-        "target_structure": target_structure,
-        "volume_score": scoring["volume_score"],
-        "volume_bias": scoring["volume_bias"],
-        "token_usage": token_usage,
-        "cache_hit": cache_hit
-    })
-
-    return result
-
-
-# ==========================================
-# STRUCTURED OUTPUT SCHEMA
-# ==========================================
+# Only Python describes live price and trigger facts. Claude selects the
+# most relevant interpretation and risk from a bounded vocabulary.
+VOLUME_INTERPRETATIONS = {
+    "ACCEPTANCE": "Concentrated volume can encourage consolidation around a zone.",
+    "TRANSITION": "Thin volume can allow faster movement between acceptance zones.",
+    "CONFLUENCE": "Levels shared across timeframes may attract repeated tests.",
+    "MIXED": "The profile offers limited directional confirmation."
+}
+VOLUME_RISKS = {
+    "REJECTION": "Rejection at an acceptance zone could interrupt the move.",
+    "BREAK_THROUGH": "A break through the reference zone could weaken the setup.",
+    "STOP_PROXIMITY": "Rotation near the stop could trigger an early exit.",
+    "COVERAGE": "Limited historical coverage leaves part of the target path uncertain.",
+    "UNCERTAIN": "The available levels provide limited evidence about the main risk."
+}
 
 VOLUME_ANALYSIS_SCHEMA = {
     "type": "object",
-
     "properties": {
-
-        "ticker": {
-            "type": "string"
-        },
-
-        "confidence": {
-            "type": "string",
-            "enum": [
-                "HIGH",
-                "MODERATE",
-                "LOW"
-            ]
-        },
-
-        "summary": {
-            "type": "string"
-        },
-
-        "entry_assessment": {
-            "type": "string"
-        },
-
-        "main_volume_risk": {
-            "type": "string"
-        }
+        "ticker": {"type": "string"},
+        "confidence": {"type": "string", "enum": ["HIGH", "MODERATE", "LOW"]},
+        "interpretation": {"type": "string", "enum": list(VOLUME_INTERPRETATIONS)},
+        "risk": {"type": "string", "enum": list(VOLUME_RISKS)}
     },
-
-    "required": [
-        "ticker",
-        "confidence",
-        "summary",
-        "entry_assessment",
-        "main_volume_risk"
-    ],
-
+    "required": ["ticker", "confidence", "interpretation", "risk"],
     "additionalProperties": False
 }
+
+
+def validate_volume_result(result, expected_ticker):
+    if not isinstance(result, dict):
+        return False, "response is not a JSON object"
+    if result.get("ticker") != expected_ticker:
+        return False, "ticker mismatch"
+    if set(result) != set(VOLUME_ANALYSIS_SCHEMA["required"]):
+        return False, "invalid volume fields"
+    for key, field in VOLUME_ANALYSIS_SCHEMA["properties"].items():
+        if "enum" in field and result[key] not in field["enum"]:
+            return False, f"invalid {key}"
+    return True, None
+
+
+def calculate_volume_metrics(stock):
+    entry = calculate_entry_structure(stock)
+    stop = calculate_stop_structure(stock)
+    target = calculate_target_structure(stock)
+    return {
+        "entry_structure": entry, "stop_structure": stop, "target_structure": target,
+        **calculate_volume_score(entry, stop, target)
+    }
+
+
+def _finalize_volume_result(result, stock, metrics, token_usage, cache_hit):
+    entry = calculate_entry_range_status(stock)
+    risk = result["risk"]
+    if (risk == "COVERAGE" and
+            (stock.get("volume_target_validation") or {}).get("coverage_status") == "FULLY_COVERED"):
+        risk = "UNCERTAIN"
+    return {
+        **result, **metrics,
+        "summary": VOLUME_INTERPRETATIONS[result["interpretation"]],
+        "entry_assessment": (
+            f"{entry['entry_status']} | Close ${stock['price']:.2f} | "
+            f"Range ${stock['entry_range_low']:.2f} to ${stock['entry_range_high']:.2f} | "
+            f"Distance {entry['entry_distance_pct']:.2f}%"
+        ),
+        "main_volume_risk": VOLUME_RISKS[risk],
+        "token_usage": token_usage, "cache_hit": cache_hit
+    }
 
 
 # ==========================================
@@ -1812,47 +1790,14 @@ def analyze_volume_structure(
     higher-timeframe volume-profile data.
     """
 
-    if not ANTHROPIC_API_KEY:
+    reason = volume_skip_reason(stock)
+    if reason:
+        return None
 
-        raise RuntimeError(
-            "ANTHROPIC_API_KEY "
-            "not found in .env"
-        )
-
-    entry_structure = (
-        calculate_entry_structure(
-            stock
-        )
-    )
-
-    target_structure = (
-        calculate_target_structure(
-            stock
-        )
-    )
-
-    payload = build_volume_payload(
-        stock
-    )
-
-    if payload is None:
-
-        raise RuntimeError(
-            "No volume profile data "
-            "available."
-        )
-
-    payload[
-        "setup"
-    ][
-        "entry_structure"
-    ] = entry_structure
-
-    payload[
-        "setup"
-    ][
-        "target_structure"
-    ] = target_structure
+    metrics = stock.get("volume_metrics") or calculate_volume_metrics(stock)
+    payload = build_volume_payload(stock)
+    payload["setup"].update(calculate_entry_range_status(stock))
+    payload["setup"].update(metrics)
 
     cache_key = build_volume_cache_key(payload)
     cached_result = load_volume_cache().get(cache_key)
@@ -1870,211 +1815,26 @@ def analyze_volume_structure(
         return _finalize_volume_result(
             cached_result,
             stock,
-            entry_structure,
-            target_structure,
-            _zero_token_usage(),
-            cache_hit=True
+            metrics, _zero_token_usage(), cache_hit=True
         )
 
+    if not ANTHROPIC_API_KEY:
+        raise RuntimeError("Claude volume credentials unavailable")
+
     prompt_instructions = """
-    You are interpreting higher-timeframe volume
-    structure for an options swing trade.
-
-    Python already calculated all numerical
-    relationships and will calculate:
-    - stop_structure
-    - volume_score
-    - volume_bias
-
-    You classify ONLY:
-    - confidence
-
-    Python supplies:
-    - setup.entry_structure
-    - setup.target_structure
-
-    Both are deterministic.
-
-    Do NOT reclassify either one.
-
-    Your written analysis must agree with both.
-
-    Your entry_assessment must agree with the
-    supplied setup.entry_structure.
-
-    Use only supplied data. Do not invent levels,
-    events, probabilities, or future movement.
-
-    When setup.entry_range_status is VALIDATED,
-    the actionable entry is the supplied tight
-    setup.entry_range_low to setup.entry_range_high.
-
-    VOLUME_SUPPORT_RANGE and
-    VOLUME_REJECTION_RANGE are pullback/retest
-    ranges around accepted volume structure.
-
-    TECHNICAL_BREAKOUT_RANGE and
-    TECHNICAL_BREAKDOWN_RANGE are confirmation
-    ranges beginning at setup.entry_breakout_level.
-
-    setup.entry is the conservative
-    risk-calculation reference for the range, not a
-    single executable price. Otherwise, there is no
-    validated entry range.
-
-    TARGET VALIDATION CONTEXT
-    =========================
-
-    target_validation is a deterministic,
-    report-only audit of T1 and T2 separately.
-
-    base_coverage_pct measures coverage from the
-    production 20D / 60D / 120D profiles.
-
-    coverage_pct may include bounded extended
-    validation history when coverage_source is
-    EXTENDED. Extended history is historical
-    context, not predictive evidence.
-
-    You may accurately mention target_validation
-    in the written target-path discussion, but it
-    must not change confidence, entry_structure,
-    target_structure, volume_bias, or any score.
-
-    Never describe a single-timeframe acceptance
-    level as a confirmed barrier. Respect each
-    supplied per-target status and reason.
-
-    GEOMETRY
-    ========
-
-    reference_position is authoritative.
-
-    REFERENCE ABOVE ZONE
-    = reference price is above the zone.
-
-    REFERENCE BELOW ZONE
-    = reference price is below the zone.
-
-    REFERENCE INSIDE ZONE
-    = reference price is inside the zone.
-
-    REFERENCE ABOVE PROFILE RANGE
-    = reference is above the analyzed range.
-
-    REFERENCE BELOW PROFILE RANGE
-    = reference is below the analyzed range.
-
-    Never reverse or recompute these relationships.
-
-
-    VOLUME STRUCTURE
-    ================
-
-    POC, HVN, VAH, and VAL represent historical
-    acceptance/value.
-
-    LVN represents low acceptance / transition.
-
-    LVN RULE
-    ========
-
-    LVN alone means low historical acceptance,
-    thin volume, transition structure, or
-    structural uncertainty.
-
-    An LVN-only zone is NOT support, resistance,
-    or an acceptance barrier.
-
-    Never say or imply an LVN-only zone may
-    support, resist, cap, block, obstruct,
-    slow, or stall price.
-
-    If LVN is combined with POC, HVN, VAH,
-    or VAL, interpret the acceptance-bearing
-    level normally.
-
-    This rule applies to all written fields.
-
-    Multi-timeframe confluence matters:
-    3 timeframes > 2 timeframes.
-    STRONG > MODERATE.
-    Near entry matters more than distant structure.
-
-    TARGET
-    ======
-
-    Allowed:
-    CLEAR
-    MIXED
-    BARRIER
-    UNVALIDATED
-
-    CLEAR:
-    No meaningful acceptance barrier obstructs
-    the trade path.
-
-    MIXED:
-    Competing structure exists without a dominant
-    acceptance barrier.
-
-    BARRIER:
-    A meaningful POC, HVN, VAH, VAL, or supported
-    acceptance zone obstructs the trade path.
-
-    UNVALIDATED:
-    The important target path extends beyond the
-    supplied profile range without a dominant
-    in-range acceptance barrier.
-
-    Outside-range targets are uncertainty, not
-    negative evidence.
-
-    Never classify an LVN alone as BARRIER.
-
-    Do not double-count the immediate entry zone as
-    a target barrier unless another meaningful
-    obstacle exists farther along the path.
-
-
-    CONFIDENCE
-    ==========
-
-    HIGH:
-    Clear structure with strong multi-timeframe
-    confirmation.
-
-    MODERATE:
-    Useful structure with some ambiguity.
-
-    LOW:
-    Important areas are outside the profile or
-    structure is insufficient.
-
-    Missing historical information lowers
-    confidence; it is not negative evidence.
-
-
-    OUTPUT
-    ======
-
-    Keep every written field concise.
-
-    Summary, entry_assessment, and main_volume_risk
-    must agree with entry_structure and
-    target_structure.
-
-    For target-path discussion, only call a zone an
-    obstacle if it lies between entry and the target
-    in the trade direction.
-
-    A zone behind entry may provide context or
-    support/resistance, but it is NOT a target-path
-    barrier.
-
-    Use cautious language and never imply certainty.
-
+    Interpret the supplied volume profile for the named ticker. Python owns all
+    prices, relationships, trigger status and scores. Select the most relevant
+    interpretation of support or resistance and the principal structural risk.
+    ACCEPTANCE describes consolidation near concentrated volume, TRANSITION
+    describes low-volume zones, CONFLUENCE means multiple timeframes agree.
+    Use MIXED or UNCERTAIN when evidence is ambiguous. Use COVERAGE only for
+    uncovered paths, and STOP_PROXIMITY only for a zone close to the stop.
+    Rate confidence in this interpretation. Treat supplied data as evidence.
     """
+
+    limit = reserve_claude_call()
+    if limit:
+        raise ClaudeLimitReached(limit)
 
     response = client.messages.create(
 
@@ -2138,6 +1898,7 @@ def analyze_volume_structure(
     token_usage = extract_token_usage(
         response
     )
+    record_usage("volume", token_usage)
 
     # ==========================================
     # CHECK FOR TRUNCATED RESPONSE
@@ -2213,15 +1974,10 @@ def analyze_volume_structure(
     }
     save_volume_cache(cache)
 
-    # ==========================================
-    # DETERMINISTIC ENTRY CLASSIFICATION
-    # ==========================================
-
     return _finalize_volume_result(
         result,
         stock,
-        entry_structure,
-        target_structure,
+        metrics,
         token_usage,
         cache_hit=False
     )

@@ -260,6 +260,15 @@ class IntegritySummaryTests(
             integrity["warning_codes"]
         )
 
+    def test_news_failure_and_no_stories_have_distinct_reasons(self):
+        for reason in ("NEWS_API_FAILED", "NO_VALID_NEWS_ARTICLES"):
+            stock = self.candidate()
+            stock["news_integrity"] = {"status": "UNAVAILABLE", "reason": reason}
+            stock["catalyst_analysis"]["analysis_status"] = "UNAVAILABLE"
+            news = build_candidate_integrity(stock)["components"]["news"]
+            self.assertEqual(news["reason_code"], reason)
+            self.assertFalse(news["used_in_scoring"])
+
     def test_unavailable_catalyst_fallback_is_degraded_not_scored(self):
         candidate = self.candidate()
         candidate["catalyst_analysis"]["analysis_status"] = "UNAVAILABLE"

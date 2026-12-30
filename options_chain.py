@@ -1,3 +1,5 @@
+import math
+from scan_controls import alpaca_get, next_page
 import os
 import requests
 
@@ -11,6 +13,7 @@ from datetime import (
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
+from config import ALPACA_HISTORY_DELAY_MINUTES
 
 
 load_dotenv()
@@ -61,7 +64,6 @@ OPTION_DATA_SOURCE = "ALPACA_INDICATIVE"
 
 _market_session_close_cache = {}
 
-_daily_option_volume_access_denied = False
 _recent_market_sessions_cache = {}
 
 
@@ -283,7 +285,7 @@ def get_market_session_close(
 
     session_string = session_date.isoformat()
 
-    response = requests.get(
+    response = alpaca_get(
         url,
         headers=headers,
         params={
@@ -858,6 +860,7 @@ def get_option_chain(
 
 
     all_snapshots = {}
+    seen_pages = set()
 
     page_token = None
 
@@ -871,7 +874,7 @@ def get_option_chain(
             ] = page_token
 
 
-        response = requests.get(
+        response = alpaca_get(
             url,
             headers=headers,
             params=params,
@@ -941,10 +944,9 @@ def get_option_chain(
         data = response.json()
 
 
-        snapshots = data.get(
-            "snapshots",
-            {}
-        )
+        snapshots = data.get("snapshots")
+        if not isinstance(snapshots, dict) or (seen_pages and not snapshots):
+            raise ValueError("Missing option snapshot page")
 
 
         all_snapshots.update(
@@ -952,9 +954,7 @@ def get_option_chain(
         )
 
 
-        page_token = data.get(
-            "next_page_token"
-        )
+        page_token = next_page(data, seen_pages)
 
 
         if not page_token:
@@ -1201,14 +1201,14 @@ def get_recent_market_sessions(
     if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
         raise RuntimeError("Alpaca API keys not found in .env")
 
-    response = requests.get(
+    response = alpaca_get(
         f"{ALPACA_TRADING_URL}/v2/calendar",
         headers={
             "APCA-API-KEY-ID": ALPACA_API_KEY,
             "APCA-API-SECRET-KEY": ALPACA_SECRET_KEY
         },
         params={
-            "start": (session_date - timedelta(days=14)).isoformat(),
+            "start": (session_date - timedelta(days=max(14, count * 2))).isoformat(),
             "end": session_date.isoformat(),
             "date_type": "TRADING"
         },
@@ -1567,7 +1567,8 @@ def filter_option_contracts(
         )
 
 
-        if bid <= 0 or ask <= 0:
+        if not all(type(p) in (float, int) and p > 0 and math.isfinite(p)
+                   for p in (bid, ask)) or bid > ask:
             continue
 
 
@@ -1759,10 +1760,11 @@ def get_open_interest_map(
     }
 
     open_interest_map = {}
+    seen_pages = set()
 
     while True:
 
-        response = requests.get(
+        response = alpaca_get(
             url,
             headers=headers,
             params=params,
@@ -1773,10 +1775,9 @@ def get_open_interest_map(
 
         data = response.json()
 
-        contracts = data.get(
-            "option_contracts",
-            []
-        )
+        contracts = data.get("option_contracts")
+        if not isinstance(contracts, list) or (seen_pages and not contracts):
+            raise ValueError("Missing option open-interest page")
 
         for contract in contracts:
 
@@ -1819,10 +1820,7 @@ def get_open_interest_map(
                         open_interest_date
                 }
 
-        page_token = (
-            data.get("next_page_token")
-            or data.get("page_token")
-        )
+        page_token = next_page(data, seen_pages, "next_page_token" if "next_page_token" in data else "page_token")
 
         if not page_token:
             break
@@ -1833,166 +1831,73 @@ def get_open_interest_map(
 
     return open_interest_map
 
-def get_daily_volume_map(
-    option_symbols
-):
-    """
-    Retrieve the most recent daily option
-    volume for each contract.
-
-    Alpaca allows up to 100 option symbols
-    per historical bars request.
-    """
-
-    global _daily_option_volume_access_denied
-
-    if (
-        not option_symbols
-        or _daily_option_volume_access_denied
-    ):
+def get_daily_volume_map(option_symbols, market_session_date, *, now_utc=None):
+    """Request only the scanner's completed session, including early closes."""
+    if not option_symbols:
         return {}
 
-    url = (
-        "https://data.alpaca.markets/"
-        "v1beta1/options/bars"
-    )
+    session = normalize_market_session_date(market_session_date)
+    close = get_market_session_close(session).astimezone(timezone.utc)
+    now = now_utc or datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=ALPACA_HISTORY_DELAY_MINUTES)
+    if cutoff < close:
+        print("Daily option volume pending the Alpaca Basic history delay.")
+        return {}
 
+    midnight = datetime.combine(session, datetime.min.time(), tzinfo=MARKET_TIMEZONE)
+    start = midnight.astimezone(timezone.utc)
+    end = min(cutoff, (midnight + timedelta(days=1, seconds=-1)).astimezone(timezone.utc))
     headers = {
-        "APCA-API-KEY-ID":
-            ALPACA_API_KEY,
-
-        "APCA-API-SECRET-KEY":
-            ALPACA_SECRET_KEY
+        "APCA-API-KEY-ID": ALPACA_API_KEY,
+        "APCA-API-SECRET-KEY": ALPACA_SECRET_KEY,
     }
-
-    now = datetime.now(
-        timezone.utc
-    )
-
-    start = (
-        now
-        - timedelta(days=7)
-    )
-
     volume_map = {}
-
-    # Process max 100 symbols at a time
-    for index in range(
-        0,
-        len(option_symbols),
-        100
-    ):
-
-        batch = option_symbols[
-            index:index + 100
-        ]
-
+    for index in range(0, len(option_symbols), 100):
+        batch = option_symbols[index:index + 100]
         params = {
-            "symbols":
-                ",".join(batch),
-
-            "timeframe":
-                "1Day",
-
-            "start":
-                start.isoformat(),
-
-            "end":
-                now.isoformat(),
-
-            "limit":
-                10000,
-
-            "sort":
-                "asc"
+            "symbols": ",".join(batch),
+            "timeframe": "1Day",
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "limit": 10000,
+            "sort": "asc",
         }
-
+        seen_pages = set()
+        batch_volumes = {}
         while True:
-
-            response = requests.get(
-                url,
-                headers=headers,
-                params=params,
-                timeout=30
-            )
-
-            # ==========================================
-            # HISTORICAL VOLUME NOT AVAILABLE
-            # ==========================================
-
-            if response.status_code == 403:
-                _daily_option_volume_access_denied = (
-                    True
+            try:
+                response = alpaca_get(
+                    "https://data.alpaca.markets/v1beta1/options/bars",
+                    headers=headers, params=params.copy(), timeout=30
                 )
-
-                print(
-                    "Daily option volume is unavailable "
-                    "on the current Alpaca data access."
-                )
-
-                print(
-                    "Continuing with open interest, "
-                    "delta, DTE, and spread."
-                )
-
-                return {}
-
-            response.raise_for_status()
-
-            data = response.json()
-
-            bars_data = data.get(
-                "bars",
-                {}
-            )
-
-            # Expected multi-symbol format:
-            #
-            # {
-            #   "MSFT...": [bar, bar],
-            #   "MSFT...": [bar, bar]
-            # }
-
-            if isinstance(
-                bars_data,
-                dict
-            ):
-
-                for (
-                    symbol,
-                    bars
-                ) in bars_data.items():
-
-                    if not bars:
+                if response.status_code == 403:
+                    if params["end"] != close.isoformat() and "page_token" not in params:
+                        print("Option bars denied (403). Retrying at the official close.")
+                        params["end"] = close.isoformat()
                         continue
-
-                    latest_bar = bars[-1]
-
-                    volume_map[
-                        symbol
-                    ] = {
-                        "volume":
-                            latest_bar.get(
-                                "v",
-                                0
-                            ),
-
-                        "volume_date":
-                            latest_bar.get(
-                                "t"
-                            )
-                    }
-
-            page_token = data.get(
-                "next_page_token"
-            )
-
-            if not page_token:
+                    print("Option bars denied (403). Daily volume unavailable for this batch.")
+                    break
+                response.raise_for_status()
+                data = response.json()
+                bars = data.get("bars") if isinstance(data, dict) else None
+                if not isinstance(bars, dict) or (seen_pages and not bars):
+                    raise ValueError("Missing option volume page")
+                token = next_page(data, seen_pages)
+            except (requests.RequestException, ValueError) as error:
+                print(f"Daily option volume unavailable ({type(error).__name__}).")
                 break
 
-            params["page_token"] = (
-                page_token
-            )
+            for symbol in batch:
+                rows = bars.get(symbol)
+                if isinstance(rows, list) and rows and isinstance(rows[-1], dict):
+                    batch_volumes[symbol] = {
+                        "volume": rows[-1].get("v"),
+                        "volume_date": rows[-1].get("t"),
+                    }
+            if not token:
+                volume_map.update(batch_volumes)
+                break
+            params["page_token"] = token
 
     return volume_map
 
@@ -2015,7 +1920,7 @@ def add_liquidity_data(
 
     volume_map = (
         get_daily_volume_map(
-            symbols
+            symbols, market_session_date
         )
     )
 

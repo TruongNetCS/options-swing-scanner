@@ -738,7 +738,6 @@ def calculate_setup_score(setup):
         )
     }
 
-    return df
 
 def classify_price_structure(df, setup):
     """
@@ -748,8 +747,6 @@ def classify_price_structure(df, setup):
     latest = df.iloc[-1]
 
     price = latest["close"]
-    ema20 = latest["ema20"]
-    ema50 = latest["ema50"]
 
     prior_high20 = latest["prior_high20"]
     prior_low20 = latest["prior_low20"]
@@ -1076,7 +1073,6 @@ def calculate_trade_levels(df, setup):
 
     latest = df.iloc[-1]
 
-    price = latest["close"]
     high = latest["high"]
     low = latest["low"]
 
@@ -1119,29 +1115,8 @@ def calculate_trade_levels(df, setup):
         # ENTRY
         # ------------------------------
 
-        if structure == "BREAKOUT CANDIDATE":
-
-            entry = (
-                prior_high20
-                + (atr * 0.05)
-            )
-
-        elif structure == "BULLISH BREAKOUT":
-
-            entry = (
-                high
-                + (atr * 0.05)
-            )
-
-        else:
-
-            # Pullback / continuation
-            # Enter above today's high
-            entry = (
-                high
-                + (atr * 0.05)
-            )
-
+        reference = prior_high20 if structure == "BREAKOUT CANDIDATE" else high
+        entry = reference + (atr * 0.05)
 
         # ------------------------------
         # INVALIDATION / STOP
@@ -1184,29 +1159,8 @@ def calculate_trade_levels(df, setup):
         # ENTRY
         # ------------------------------
 
-        if structure == "BREAKDOWN CANDIDATE":
-
-            entry = (
-                prior_low20
-                - (atr * 0.05)
-            )
-
-        elif structure == "BEARISH BREAKDOWN":
-
-            entry = (
-                low
-                - (atr * 0.05)
-            )
-
-        else:
-
-            # Bearish continuation / pullback
-            # Enter below today's low
-            entry = (
-                low
-                - (atr * 0.05)
-            )
-
+        reference = prior_low20 if structure == "BREAKDOWN CANDIDATE" else low
+        entry = reference - (atr * 0.05)
 
         # ------------------------------
         # INVALIDATION / STOP

@@ -643,6 +643,21 @@ class EarningsFreshnessTests(
             original_text
         )
 
+    def test_http_error_is_safe_on_first_and_cached_lookup(self):
+        response = earnings.requests.Response()
+        response.status_code = 500
+        response.url = "https://example.invalid/query?apikey=dummy-private-value"
+        with patch.object(earnings, "ALPHA_VANTAGE_API_KEY", "dummy-private-value"), patch.object(
+                earnings.requests, "get", return_value=response) as request:
+            for symbol in ("MSFT", "AMZN"):
+                result = earnings.get_earnings_lookup(
+                    symbol, self.POST_CLOSE_UTC, self.SESSION_CLOSE_UTC
+                )
+                self.assertEqual(result["error"], "EARNINGS_HTTP_500")
+                self.assertNotIn("dummy-private-value", str(result))
+                self.assertNotIn("dummy-private-value", str(earnings._calendar_failure))
+            request.assert_called_once()
+
     def test_recent_confirmed_event_survives_live_calendar_omission(self):
         confirmed_at = datetime(
             2026, 9, 10, 20, 30,
@@ -695,6 +710,16 @@ class EarningsFreshnessTests(
                 "earnings_penalty": 20
             }
         )
+
+    def test_quarter_rollover_is_not_a_date_revision(self):
+        def record(day, period):
+            return earnings.record_confirmed_event(
+                "TEST", {"earnings_date": day, "fiscal_date_ending": period}, self.POST_CLOSE_UTC)
+        record("2026-10-28", "2026-09-30")
+        self.assertTrue(record("2026-10-29", "2026-09-30")["earnings_date_changed"])
+        result = record("2027-01-28", "2026-12-31")
+        self.assertTrue(result["new_fiscal_period"])
+        self.assertFalse(result["earnings_date_changed"])
 
     def test_confirmed_date_revision_is_disclosed(self):
         first = earnings.record_confirmed_event(

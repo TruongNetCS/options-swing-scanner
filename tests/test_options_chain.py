@@ -79,6 +79,18 @@ class OptionQuoteFreshnessTests(
             "impliedVolatility": 0.30
         }
 
+    def test_bad_prices_do_not_remove_valid_neighbor(self):
+        timestamp = "2026-08-31T19:59:38Z"
+        snapshots = {"MSFT261002C00500000": self.snapshot(timestamp)}
+        bad = [(2.1, 2), (0, 1), (1, -1), (float("nan"), 1),
+               (1, float("inf")), (True, 1), ("bad", 2)]
+        for i, (bid, ask) in enumerate(bad, 1):
+            snapshots[f"MSFT261002C{500000 + i * 1000:08d}"] = self.snapshot(timestamp, bid, ask)
+        options = filter_option_contracts(
+            snapshots, self.TODAY, self.MARKET_SESSION, ticker="MSFT",
+            now_utc=self.NOW_UTC, market_session_close=self.SESSION_CLOSE_UTC)
+        self.assertEqual([o["ticker"] for o in options], ["MSFT261002C00500000"])
+
     def test_preserves_fresh_nanosecond_timestamp(
         self
     ):

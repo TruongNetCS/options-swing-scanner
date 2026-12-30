@@ -2,6 +2,7 @@ import os
 import re
 import time
 import requests
+from scan_controls import record_request
 import html
 import unicodedata
 
@@ -543,10 +544,22 @@ def classify_title_relevance(
 
     return "INDIRECT"
 
+def parse_publication_time(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})", value
+    ):
+        raise ValueError("Missing publication time")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("Missing publication timezone")
+    return parsed.astimezone(timezone.utc)
+
+
 def get_recent_news(
     ticker,
     days_back=7,
-    limit=10
+    limit=10,
+    *, now_utc=None, rejected=None
 ):
     """
     Get recent news for one ticker from Massive.
@@ -554,8 +567,9 @@ def get_recent_news(
 
     url = "https://api.massive.com/v2/reference/news"
 
+    now_utc = now_utc or datetime.now(timezone.utc)
     start_date = (
-        datetime.now(timezone.utc)
+        now_utc
         - timedelta(days=days_back)
     )
 
@@ -587,8 +601,9 @@ def get_recent_news(
 
     max_retries = 5
 
-    for attempt in range(max_retries):
+    for _ in range(max_retries):
 
+        record_request("Massive")
         response = requests.get(
             url,
             params=params,
@@ -611,14 +626,31 @@ def get_recent_news(
 
         data = response.json()
 
-        results = data.get(
-            "results",
-            []
-        )
+        if not isinstance(data, dict) or data.get("status") in ("ERROR", "NOT_AUTHORIZED"):
+            raise RuntimeError("NEWS_PROVIDER_ERROR")
+        results = data.get("results")
+        if not isinstance(results, list):
+            if data.get("count") == 0:
+                return []
+            raise RuntimeError("NEWS_INVALID_RESPONSE")
 
         articles = []
 
         for article in results:
+            value = article.get("published_utc") if isinstance(article, dict) else None
+            reason = None
+            try:
+                published = parse_publication_time(value)
+                if published < start_date:
+                    reason = "STALE"
+                elif published > now_utc:
+                    reason = "FUTURE"
+            except (ValueError, OverflowError):
+                reason = "MALFORMED" if value else "MISSING"
+            if reason:
+                if rejected is not None:
+                    rejected[reason] = rejected.get(reason, 0) + 1
+                continue
 
             publisher = article.get(
                 "publisher",
@@ -790,8 +822,6 @@ def get_recent_news(
             # TICKER-SPECIFIC INSIGHT
             # =====================================
 
-            ticker_insight_found = False
-
             for insight in insights:
 
                 insight_ticker = str(
@@ -805,8 +835,6 @@ def get_recent_news(
                         insight_ticker
                         == ticker.upper()
                 ):
-                    ticker_insight_found = True
-
                     relevance_score += 2
 
                     break
@@ -914,7 +942,7 @@ def get_recent_news(
         f"{max_retries} retries."
     )
 
-    return []
+    raise RuntimeError("NEWS_RATE_LIMITED")
 
 if __name__ == "__main__":
 

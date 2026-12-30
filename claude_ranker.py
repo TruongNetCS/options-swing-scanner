@@ -1,3 +1,4 @@
+from claude_checks import catalyst_skip_reason
 import os
 import json
 import hashlib
@@ -5,6 +6,7 @@ import anthropic
 
 from pathlib import Path
 
+from scan_controls import record_usage, reserve_claude_call
 from claude_usage import (
     extract_token_usage
 )
@@ -408,7 +410,7 @@ def build_unavailable_catalyst_result(ticker, reason):
         ),
         "main_catalyst": "No validated catalyst interpretation is available.",
         "main_risk": (
-            "Catalyst context is incomplete because the analysis failed."
+            "Catalyst coverage is incomplete. Review the analysis status."
         ),
         "analysis_status": "UNAVAILABLE",
         "failure_reason": reason,
@@ -528,9 +530,8 @@ def calculate_stable_catalyst_strength(
     classifications into a deterministic
     catalyst strength.
 
-    Claude classifies evidence.
-    Python determines STRONG / MODERATE /
-    WEAK / NONE.
+    Strength depends on materiality and directness. The independent
+    count is retained for callers and validated with the other evidence.
     """
 
     materiality = str(
@@ -541,29 +542,6 @@ def calculate_stable_catalyst_strength(
     directness = str(
         primary_directness
     ).strip().upper()
-
-
-    try:
-
-        catalyst_count = int(
-            independent_material_count
-        )
-
-    except (
-        TypeError,
-        ValueError
-    ):
-
-        catalyst_count = 0
-
-
-    catalyst_count = max(
-        0,
-        min(
-            catalyst_count,
-            3
-        )
-    )
 
 
     # ======================================
@@ -654,6 +632,10 @@ def analyze_candidate(
     """
 
     ticker = stock["ticker"]
+
+    reason = catalyst_skip_reason(stock)
+    if reason:
+        return build_unavailable_catalyst_result(ticker, reason)
 
     news_items = []
 
@@ -1010,6 +992,10 @@ Stock data:
     "TBD", "N/A", or dummy text.
     """
 
+    limit = reserve_claude_call()
+    if limit:
+        return build_unavailable_catalyst_result(ticker, limit)
+
     response = client.messages.create(
         model="claude-sonnet-5",
         max_tokens=2000,
@@ -1142,6 +1128,7 @@ Stock data:
     token_usage = extract_token_usage(
         response
     )
+    record_usage("catalyst", token_usage)
 
     # ==========================================
     # CHECK WHETHER CLAUDE HIT OUTPUT LIMIT
@@ -1555,75 +1542,3 @@ def calculate_final_score(stock, catalyst):
         "adjustment": adjustment,
         "setup_type": setup_type
     }
-
-if __name__ == "__main__":
-
-    test_stock = {
-        "ticker": "MSFT",
-        "trend": "BULLISH",
-        "structure": "BULLISH PULLBACK",
-        "score": 83,
-        "price": 483.24,
-        "rsi": 46.98,
-        "atr_pct": 2.18,
-        "relative_volume": 1.0,
-        "relative_strength_5d": -1.09,
-        "relative_strength_20d": 22.98,
-        "distance_from_ema20": 1.5,
-        "distance_to_resistance": 4.0,
-        "distance_to_support": 10.0,
-        "ema20_slope": 1.2,
-        "ema50_slope": 2.0,
-
-        "news": [
-            {
-                "title":
-                    "2 Energy Stocks Riding the Data Center Power Crunch",
-
-                "description":
-                    "Constellation Energy signed a 20-year power deal with Microsoft.",
-
-                "published_utc":
-                    "2026-08-23T18:35:00Z",
-
-                "publisher":
-                    "The Motley Fool",
-
-                "relevance_type":
-                    "INDIRECT"
-            }
-        ]
-    }
-
-    try:
-
-        result = analyze_candidate(
-            test_stock
-        )
-
-        print()
-        print(
-            json.dumps(
-                result,
-                indent=2
-            )
-        )
-
-    except anthropic.BadRequestError as e:
-
-        print()
-        print("=" * 60)
-        print("ANTHROPIC BAD REQUEST")
-        print("=" * 60)
-
-        print("Status code:")
-        print(e.status_code)
-
-        print()
-        print("Full error body:")
-        print(
-            json.dumps(
-                e.body,
-                indent=2
-            )
-        )

@@ -170,7 +170,10 @@ def evaluate_news_integrity(
             "NEWS_ARTICLES_QUARANTINED"
         )
 
-    if (
+    if evidence.get("reason") in ("NEWS_API_FAILED", "NO_VALID_NEWS_ARTICLES"):
+        status = "DEGRADED"
+        reason_code = evidence["reason"]
+    elif (
             evidence.get("status") == "FRESH"
             and accepted_count > 0
             and (
@@ -409,23 +412,19 @@ def evaluate_earnings_integrity(
         status = "PASS"
         reason_code = None
 
-    elif (
-            calendar_is_fresh
-            and data_status
-            == "DATE_UNCONFIRMED"
-    ):
+    elif data_status == "DATE_UNCONFIRMED":
         status = "DEGRADED"
         reason_code = (
             "EARNINGS_DATE_UNCONFIRMED"
         )
 
-    elif data_status == "STALE_CALENDAR":
+    elif data_status == "STALE_CALENDAR" or calendar_status == "STALE":
         status = "DEGRADED"
         reason_code = (
             "EARNINGS_CALENDAR_STALE"
         )
 
-    elif data_status == "CALENDAR_UNAVAILABLE":
+    elif data_status == "CALENDAR_UNAVAILABLE" or calendar_status == "UNAVAILABLE":
         status = "DEGRADED"
         reason_code = (
             "EARNINGS_CALENDAR_UNAVAILABLE"

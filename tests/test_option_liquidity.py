@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import options_chain
 
@@ -17,34 +17,48 @@ from options_chain import (
 class OptionLiquidityIntegrityTests(unittest.TestCase):
 
     def setUp(self):
-        options_chain._daily_option_volume_access_denied = False
+        self.close = datetime(2026, 11, 27, 18, tzinfo=timezone.utc)
+        self.session = self.close.date()
+        self.start_patch = patch.object(options_chain, "get_market_session_close", return_value=self.close)
+        self.start_patch.start()
+        self.addCleanup(self.start_patch.stop)
 
-    def tearDown(self):
-        options_chain._daily_option_volume_access_denied = False
+    def fetch(self, minutes=20):
+        return get_daily_volume_map(
+            ["OPTION1"], self.session, now_utc=self.close + timedelta(minutes=minutes)
+        )
 
-    def test_daily_volume_403_is_requested_only_once_per_scan(self):
-        denied = Mock()
-        denied.status_code = 403
+    @patch.object(options_chain.requests, "get")
+    def test_volume_waits_for_delay_and_caps_at_session_end(self, get):
+        get.return_value.json.return_value = {"bars": {}}
+        self.assertEqual(self.fetch(19), {})
+        get.assert_not_called()
+        self.fetch(20)
+        self.assertEqual(get.call_args.kwargs["params"]["end"], self.close.isoformat())
+        self.fetch(30)
+        self.assertEqual(get.call_args.kwargs["params"]["end"], "2026-11-27T18:10:00+00:00")
+        self.fetch(4320)
+        params = get.call_args.kwargs["params"]
+        self.assertEqual(params["start"], "2026-11-27T05:00:00+00:00")
+        self.assertEqual(params["end"], "2026-11-28T04:59:59+00:00")
 
-        with patch.object(
-            options_chain.requests,
-            "get",
-            return_value=denied
-        ) as request_get, patch.object(
-            options_chain,
-            "ALPACA_API_KEY",
-            "test-key"
-        ), patch.object(
-            options_chain,
-            "ALPACA_SECRET_KEY",
-            "test-secret"
-        ):
-            first = get_daily_volume_map(["OPTION1"])
-            second = get_daily_volume_map(["OPTION2"])
+    @patch.object(options_chain.requests, "get")
+    def test_denied_batch_does_not_disable_later_requests(self, get):
+        denied = Mock(status_code=403)
+        ok = Mock(status_code=200)
+        ok.json.return_value = {"bars": {"OPTION1": [{"v": 78, "t": "2026-11-27T05:00:00Z"}]}}
+        get.side_effect = [denied, denied, denied, ok]
+        self.assertEqual(self.fetch(60), {})
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(self.fetch(60)["OPTION1"]["volume"], 78)
+        self.assertEqual(get.call_args.kwargs["params"]["end"], self.close.isoformat())
 
-        self.assertEqual(first, {})
-        self.assertEqual(second, {})
-        request_get.assert_called_once()
+    @patch.object(options_chain.requests, "get")
+    def test_missing_volume_and_timeout_are_not_zero(self, get):
+        get.return_value.json.return_value = {"bars": {"OPTION1": [{"t": "2026-11-27"}]}}
+        self.assertIsNone(self.fetch()["OPTION1"]["volume"])
+        get.side_effect = options_chain.requests.Timeout()
+        self.assertEqual(self.fetch(), {})
 
     def test_zero_open_interest_is_distinct_from_missing(self):
         accepted = [date(2026, 9, 4), date(2026, 9, 8)]

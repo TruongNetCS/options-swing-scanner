@@ -2,6 +2,7 @@
 .venv/
 __pycache__/
 intraday_cache/
+daily_cache/
 catalyst_cache.json
 volume_analysis_cache.json
 validation_signals.json

@@ -1,6 +1,9 @@
 import json
+import math
+import tempfile
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 
@@ -11,13 +14,9 @@ VALIDATION_SIGNAL_FILE = Path(__file__).with_name(
 ENTRY_PLAN_MAX_WAIT_SESSIONS = 5
 ENTRY_PLAN_MAX_HOLDING_SESSIONS = 20
 
-TERMINAL_LIFECYCLE_STATUSES = {
-    "FAILED_BEFORE_ENTRY",
-    "ENTRY_EXPIRED",
-    "STOP_REACHED",
-    "TARGET_2_REACHED",
-    "TIME_EXIT"
-}
+
+class SignalHistoryError(Exception):
+    """History cannot safely be loaded or replaced."""
 
 
 def _normalize_date(value):
@@ -49,12 +48,111 @@ def _records_from_bars(bars):
     return sorted(normalized, key=lambda item: item["date"])
 
 
-def _level_hit(bar, level):
-    return bar["low"] <= level <= bar["high"]
+TERMINAL_STATUSES = {
+    "TARGET_2_REACHED", "STOP_REACHED", "TIME_EXIT", "ENTRY_EXPIRED", "FAILED_BEFORE_ENTRY"
+}
+MARKET_ZONE = ZoneInfo("America/New_York")
+
+
+def _first_observable_date(signal, generated):
+    # Actual trading dates come from the completed SPY sessions or supplied bars.
+    earliest = generated + timedelta(days=1)
+    stamp = signal.get("scan_as_of_utc")
+    if stamp is None:
+        return earliest
+    observed = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    if observed.tzinfo is None:
+        raise ValueError("Replay requires a timezone-aware observation.")
+    local = observed.astimezone(MARKET_ZONE)
+    day = local.date()
+    if local.time() >= time(9, 30):
+        day += timedelta(days=1)
+    return max(earliest, day)
+
+
+def _observation_bars(signal, bars, generated, current, sessions, window):
+    earliest = _first_observable_date(signal, generated)
+    records = _records_from_bars(bars)
+    future = [bar for bar in records if earliest <= bar["date"] <= current][:window]
+    if earliest > current:
+        return []
+    while earliest.weekday() >= 5:
+        earliest += timedelta(days=1)
+    if sessions is not None:
+        calendar = sorted({_normalize_date(day) for day in sessions})
+        if not calendar or earliest < calendar[0]:
+            return None
+        expected = [day for day in calendar if earliest <= day <= current][:window]
+        if [bar["date"] for bar in future] != expected:
+            return None
+    elif future:
+        # Without the benchmark calendar, refuse a missing leading weekday.
+        if future[0]["date"] != earliest:
+            return None
+    return future
+
+
+def _stop_hit(direction, bar, stop):
+    return bar["low"] <= stop if direction == "BULLISH" else bar["high"] >= stop
+
+
+def _target_hit(direction, bar, target):
+    return bar["high"] >= target if direction == "BULLISH" else bar["low"] <= target
 
 
 def _range_hit(bar, low, high):
     return bar["high"] >= low and bar["low"] <= high
+
+
+def _entry_bounds(signal):
+    entry = float(signal["entry_reference"])
+    low = float(signal.get("entry_range_low", entry))
+    high = float(signal.get("entry_range_high", entry))
+    if not all(math.isfinite(value) and value > 0 for value in (low, high)):
+        raise ValueError("Replay requires finite positive entry bounds.")
+    return sorted((low, high))
+
+
+def _plan_levels(signal):
+    direction = signal.get("trend")
+    if direction not in {"BULLISH", "BEARISH"}:
+        raise ValueError("Replay requires BULLISH or BEARISH direction.")
+    entry = float(signal["entry_reference"])
+    stop = float(signal["stop"])
+    target_1 = float(signal["target_1"])
+    target_2 = float(signal["target_2"])
+    if (
+        not all(math.isfinite(value) and value > 0 for value in (entry, stop, target_1, target_2))
+        or (direction == "BULLISH" and not stop < entry < target_1 <= target_2)
+        or (direction == "BEARISH" and not stop > entry > target_1 >= target_2)
+    ):
+        raise ValueError("Replay requires valid entry, stop, and target levels.")
+    _entry_bounds(signal)
+    return entry, stop, target_1, target_2
+
+
+def _observe_entry(signal, bars, max_wait):
+    """Share range-entry and expiry rules between lifecycle and replay."""
+
+    low, high = _entry_bounds(signal)
+    stop = float(signal["stop"])
+
+    for index, bar in enumerate(bars[:max_wait]):
+        if _range_hit(bar, low, high):
+            return {"status": "ENTERED", "index": index, "wait_sessions": index + 1}
+        if _stop_hit(signal["trend"], bar, stop):
+            return {
+                "status": "FAILED_BEFORE_ENTRY",
+                "index": None,
+                "wait_sessions": index + 1,
+                "event_date": bar["date"].isoformat()
+            }
+
+    return {
+        "status": "ENTRY_EXPIRED" if len(bars) >= max_wait else "WAITING",
+        "index": None,
+        "wait_sessions": min(len(bars), max_wait)
+    }
 
 
 def evaluate_saved_plan_lifecycle(
@@ -62,19 +160,20 @@ def evaluate_saved_plan_lifecycle(
     bars,
     current_session=None,
     max_entry_wait_sessions=ENTRY_PLAN_MAX_WAIT_SESSIONS,
-    max_holding_sessions=ENTRY_PLAN_MAX_HOLDING_SESSIONS
+    max_holding_sessions=ENTRY_PLAN_MAX_HOLDING_SESSIONS,
+    session_dates=None
 ):
     """Evaluate a saved entry range against later completed daily bars."""
 
-    generated_session = _normalize_date(
-        signal.get("entry_plan_generated_session")
-        or signal.get("market_session_date")
-    )
-    current_session = _normalize_date(
-        current_session or datetime.now(timezone.utc)
-    )
-
-    if generated_session is None or current_session is None:
+    try:
+        generated_session = _normalize_date(
+            signal.get("entry_plan_generated_session")
+            or signal.get("market_session_date")
+        )
+        current_session = _normalize_date(
+            current_session or datetime.now(timezone.utc)
+        )
+    except (TypeError, ValueError):
         return {
             "status": "INVALID",
             "entry_reached": False,
@@ -82,16 +181,9 @@ def evaluate_saved_plan_lifecycle(
         }
 
     try:
-        entry_reference = float(signal["entry_reference"])
-        entry_low = float(
-            signal.get("entry_range_low", entry_reference)
-        )
-        entry_high = float(
-            signal.get("entry_range_high", entry_reference)
-        )
-        stop = float(signal["stop"])
-        target_1 = float(signal["target_1"])
-        target_2 = float(signal["target_2"])
+        _, stop, target_1, target_2 = _plan_levels(signal)
+        if max_entry_wait_sessions < 1 or max_holding_sessions < 1:
+            raise ValueError("Replay session limits must be positive.")
     except (KeyError, TypeError, ValueError):
         return {
             "status": "INVALID",
@@ -99,53 +191,30 @@ def evaluate_saved_plan_lifecycle(
             "last_evaluated_session": current_session.isoformat()
         }
 
-    if entry_low > entry_high:
-        entry_low, entry_high = entry_high, entry_low
-
-    future_bars = [
-        bar
-        for bar in _records_from_bars(bars)
-        if generated_session < bar["date"] <= current_session
-    ]
-
-    entry_index = None
-
-    for index, bar in enumerate(
-        future_bars[:max_entry_wait_sessions]
-    ):
-        if _range_hit(bar, entry_low, entry_high):
-            entry_index = index
-            break
-
-        invalidated_before_entry = (
-            signal.get("trend") == "BULLISH"
-            and bar["low"] <= stop
-        ) or (
-            signal.get("trend") == "BEARISH"
-            and bar["high"] >= stop
+    try:
+        future_bars = _observation_bars(
+            signal, bars, generated_session, current_session, session_dates,
+            max_entry_wait_sessions + max_holding_sessions - 1
         )
+    except (ValueError, TypeError, KeyError, OverflowError):
+        future_bars = None
+    if future_bars is None:
+        return {"status": "INSUFFICIENT_HISTORY", "entry_reached": None,
+                "last_evaluated_session": None}
 
-        if invalidated_before_entry:
-            return {
-                "status": "FAILED_BEFORE_ENTRY",
-                "entry_reached": False,
-                "event_date": bar["date"].isoformat(),
-                "entry_wait_sessions": index + 1,
-                "last_evaluated_session": current_session.isoformat()
-            }
+    observation = _observe_entry(signal, future_bars, max_entry_wait_sessions)
+    entry_index = observation["index"]
 
     if entry_index is None:
-        status = (
-            "ENTRY_EXPIRED"
-            if len(future_bars) >= max_entry_wait_sessions
-            else "WAITING"
-        )
-        return {
-            "status": status,
+        result = {
+            "status": observation["status"],
             "entry_reached": False,
-            "entry_wait_sessions": len(future_bars),
+            "entry_wait_sessions": observation["wait_sessions"],
             "last_evaluated_session": current_session.isoformat()
         }
+        if "event_date" in observation:
+            result["event_date"] = observation["event_date"]
+        return result
 
     holding_bars = future_bars[
         entry_index:entry_index + max_holding_sessions
@@ -154,9 +223,9 @@ def evaluate_saved_plan_lifecycle(
     target_1_date = None
 
     for holding_index, bar in enumerate(holding_bars):
-        stop_hit = _level_hit(bar, stop)
-        target_1_hit = _level_hit(bar, target_1)
-        target_2_hit = _level_hit(bar, target_2)
+        stop_hit = _stop_hit(signal["trend"], bar, stop)
+        target_1_hit = _target_hit(signal["trend"], bar, target_1)
+        target_2_hit = _target_hit(signal["trend"], bar, target_2)
 
         if stop_hit:
             return {
@@ -203,40 +272,68 @@ def evaluate_saved_plan_lifecycle(
 
 def _load_signal_records(path):
     path = Path(path)
-    if not path.exists():
-        return {}
-
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return {}
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise SignalHistoryError("VALIDATION_HISTORY_INVALID") from error
+    except OSError as error:
+        raise SignalHistoryError("VALIDATION_HISTORY_READ_FAILED") from error
 
-    return loaded if isinstance(loaded, dict) else {}
+    if not isinstance(loaded, dict):
+        raise SignalHistoryError("VALIDATION_HISTORY_INVALID")
+    for record in loaded.values():
+        if not isinstance(record, dict):
+            raise SignalHistoryError("VALIDATION_HISTORY_INVALID")
+        if not isinstance(record.get("ticker"), str) or not record["ticker"]:
+            raise SignalHistoryError("VALIDATION_HISTORY_INVALID")
+        if not isinstance(record.get("lifecycle", {}), dict):
+            raise SignalHistoryError("VALIDATION_HISTORY_INVALID")
+        try:
+            _normalize_date(
+                record.get("entry_plan_generated_session")
+                or record.get("market_session_date")
+            )
+        except (TypeError, ValueError) as error:
+            raise SignalHistoryError("VALIDATION_HISTORY_INVALID") from error
+    return loaded
 
 
 def _save_signal_records(records, path):
     path = Path(path)
-    temporary_path = path.with_suffix(".tmp")
-    temporary_path.write_text(
-        json.dumps(
-            records,
-            indent=2,
-            ensure_ascii=False,
-            sort_keys=True
-        ),
-        encoding="utf-8"
-    )
-    temporary_path.replace(path)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=path.name + ".", suffix=".tmp", delete=False
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            json.dump(records, temporary_file, indent=2, ensure_ascii=False, sort_keys=True)
+        temporary_path.replace(path)
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def reconcile_saved_signals(
     bars_by_ticker,
     current_session,
-    path=VALIDATION_SIGNAL_FILE
+    path=VALIDATION_SIGNAL_FILE,
+    session_dates=None
 ):
     """Persist lifecycle changes for plans from earlier sessions."""
 
-    records = _load_signal_records(path)
+    try:
+        records = _load_signal_records(path)
+    except SignalHistoryError as error:
+        return {
+            "status": "UNAVAILABLE", "reason": str(error),
+            "updates": [], "latest_by_ticker": {}, "total_count": None
+        }
     updates = []
     latest_by_ticker = {}
 
@@ -256,12 +353,30 @@ def reconcile_saved_signals(
             continue
 
         previous = signal.get("lifecycle", {}) or {}
-        lifecycle = evaluate_saved_plan_lifecycle(
-            signal,
-            bars,
-            current_session=current_session
-        )
-        signal["lifecycle"] = lifecycle
+        if previous.get("status") in TERMINAL_STATUSES:
+            lifecycle = previous
+            # Preserve legacy outcomes but flag observations with partial first bars.
+            try:
+                earliest = _first_observable_date(signal, generated_session)
+                observed = previous.get("entry_date") or previous.get("event_date")
+                if observed and _normalize_date(observed) < earliest:
+                    signal["history_warning"] = "EVENT_BEFORE_ELIGIBLE_SESSION"
+                elif earliest > generated_session + timedelta(days=1):
+                    stamp = datetime.fromisoformat(signal["scan_as_of_utc"].replace("Z", "+00:00"))
+                    local = stamp.astimezone(MARKET_ZONE)
+                    if local.weekday() < 5 and local.time() >= time(9, 30):
+                        signal["history_warning"] = "REVIEW_INTRADAY_OBSERVATION"
+            except (ValueError, TypeError, OverflowError):
+                signal["history_warning"] = "INVALID_OBSERVATION_TIME"
+        else:
+            lifecycle = evaluate_saved_plan_lifecycle(
+                signal, bars, current_session=current_session, session_dates=session_dates
+            )
+            if lifecycle["status"] == "INSUFFICIENT_HISTORY":
+                signal["history_warning"] = "INSUFFICIENT_HISTORY"
+            else:
+                signal.pop("history_warning", None)
+                signal["lifecycle"] = lifecycle
 
         if lifecycle.get("status") != previous.get("status", "WAITING"):
             updates.append({
@@ -284,30 +399,53 @@ def reconcile_saved_signals(
             }
 
     if records:
-        _save_signal_records(records, path)
+        try:
+            _save_signal_records(records, path)
+        except (OSError, UnicodeError):
+            return {
+                "status": "FAILED", "reason": "VALIDATION_HISTORY_WRITE_FAILED",
+                "updates": updates, "latest_by_ticker": latest_by_ticker,
+                "total_count": len(records)
+            }
 
     return {
         "status": "UPDATED" if updates else "UNCHANGED",
+        "warnings": [
+            f"{record['ticker']} {plan_id} {record['history_warning']}"
+            for plan_id, record in records.items() if record.get("history_warning")
+        ],
         "updates": updates,
         "latest_by_ticker": latest_by_ticker,
         "total_count": len(records)
     }
 
 
-def _target_result(direction, entry, stop, target, bars):
+def _target_result(direction, entry, stop, target, bars, max_holding_sessions):
     risk = abs(entry - stop)
 
     for offset, bar in enumerate(bars):
-        stop_hit = _level_hit(bar, stop)
-        target_hit = _level_hit(bar, target)
+        stop_hit = _stop_hit(direction, bar, stop)
+        target_hit = _target_hit(direction, bar, target)
 
         # Daily bars do not reveal intraday ordering. A same-bar
         # collision is therefore resolved stop-first to avoid an
         # optimistic validation result.
         if stop_hit:
+            # Opening gaps only apply once the position existed on a prior bar.
+            # The entry bar retains the conservative stop-first assumption.
+            exit_price = stop
+            if offset > 0:
+                exit_price = (
+                    min(stop, bar["open"])
+                    if direction == "BULLISH"
+                    else max(stop, bar["open"])
+                )
+            direction_multiplier = 1 if direction == "BULLISH" else -1
             return {
                 "outcome": "STOP",
-                "r_multiple": -1.0,
+                "r_multiple": round((exit_price - entry) * direction_multiplier / risk, 2),
+                "exit_price": exit_price,
+                "gap_exit": exit_price != stop,
                 "sessions_after_entry": offset,
                 "event_date": bar["date"].isoformat(),
                 "same_bar_collision": target_hit
@@ -331,6 +469,16 @@ def _target_result(direction, entry, stop, target, bars):
         / risk
     )
 
+    if len(bars) < max_holding_sessions:
+        return {
+            "outcome": "OPEN", "r_multiple": None,
+            "unrealized_r": round(open_r, 2),
+            "sessions_after_entry": len(bars) - 1,
+            "event_date": None,
+            "as_of_session": last_bar["date"].isoformat(),
+            "same_bar_collision": False
+        }
+
     return {
         "outcome": "TIME_EXIT",
         "r_multiple": round(open_r, 2),
@@ -343,70 +491,49 @@ def _target_result(direction, entry, stop, target, bars):
 def replay_trade_plan(
     signal,
     bars,
-    max_entry_wait_sessions=5,
-    max_holding_sessions=20
+    max_entry_wait_sessions=ENTRY_PLAN_MAX_WAIT_SESSIONS,
+    max_holding_sessions=ENTRY_PLAN_MAX_HOLDING_SESSIONS,
+    session_dates=None
 ):
     """
     Replay one saved trade plan without using its signal-day bar.
 
     T1 and T2 are evaluated independently against the same stop so
     no contract count or partial-exit assumption is introduced.
+    Range overlap uses the saved risk reference as a conservative entry
+    assumption. Gaps through stops use the adverse opening price; targets
+    remain capped at the planned target price.
     """
 
-    direction = signal.get("trend")
-    if direction not in {"BULLISH", "BEARISH"}:
-        raise ValueError("Replay requires BULLISH or BEARISH direction.")
+    entry, stop, target_1, target_2 = _plan_levels(signal)
+    direction = signal["trend"]
 
     generated_session = _normalize_date(
         signal.get("entry_plan_generated_session")
         or signal.get("market_session_date")
     )
 
-    entry = float(signal["entry_reference"])
-    stop = float(signal["stop"])
-    target_1 = float(signal["target_1"])
-    target_2 = float(signal["target_2"])
+    if max_entry_wait_sessions < 1 or max_holding_sessions < 1:
+        raise ValueError("Replay session limits must be positive.")
 
-    if entry <= 0 or abs(entry - stop) <= 0:
-        raise ValueError("Replay requires valid entry and stop levels.")
+    future_bars = _observation_bars(
+        signal, bars, generated_session, date.max, session_dates,
+        max_entry_wait_sessions + max_holding_sessions - 1
+    )
+    if future_bars is None:
+        return {"status": "INSUFFICIENT_HISTORY", "generated_session": generated_session.isoformat(),
+                "entry_date": None, "entry_wait_sessions": None, "target_1": None,
+                "target_2": None, "scores": _score_snapshot(signal)}
 
-    future_bars = [
-        bar
-        for bar in _records_from_bars(bars)
-        if bar["date"] > generated_session
-    ]
-
-    entry_window = future_bars[:max_entry_wait_sessions]
-    entry_offset = None
-
-    for offset, bar in enumerate(entry_window):
-        if _level_hit(bar, entry):
-            entry_offset = offset
-            break
-
-        invalidated_before_entry = (
-            direction == "BULLISH" and bar["low"] <= stop
-        ) or (
-            direction == "BEARISH" and bar["high"] >= stop
-        )
-
-        if invalidated_before_entry:
-            return {
-                "status": "FAILED_BEFORE_ENTRY",
-                "generated_session": generated_session.isoformat(),
-                "entry_date": None,
-                "entry_wait_sessions": offset + 1,
-                "target_1": None,
-                "target_2": None,
-                "scores": _score_snapshot(signal)
-            }
+    observation = _observe_entry(signal, future_bars, max_entry_wait_sessions)
+    entry_offset = observation["index"]
 
     if entry_offset is None:
         return {
-            "status": "ENTRY_EXPIRED",
+            "status": observation["status"],
             "generated_session": generated_session.isoformat(),
             "entry_date": None,
-            "entry_wait_sessions": len(entry_window),
+            "entry_wait_sessions": observation["wait_sessions"],
             "target_1": None,
             "target_2": None,
             "scores": _score_snapshot(signal)
@@ -427,10 +554,10 @@ def replay_trade_plan(
         "entry_reference": entry,
         "stop": stop,
         "target_1": _target_result(
-            direction, entry, stop, target_1, holding_bars
+            direction, entry, stop, target_1, holding_bars, max_holding_sessions
         ),
         "target_2": _target_result(
-            direction, entry, stop, target_2, holding_bars
+            direction, entry, stop, target_2, holding_bars, max_holding_sessions
         ),
         "scores": _score_snapshot(signal)
     }
@@ -490,6 +617,9 @@ def build_validation_signal(stock, scan_as_of_utc=None):
             or str(stock.get("market_session_date"))
         ),
         "entry_method": stock.get("entry_method"),
+        "price": stock.get("price"),
+        "entry_status": lifecycle.get("entry_status"),
+        "entry_distance_pct": lifecycle.get("entry_distance_pct"),
         "entry_range_low": stock.get("entry_range_low"),
         "entry_range_high": stock.get("entry_range_high"),
         "entry_reference": stock.get("entry_reference"),
@@ -562,7 +692,15 @@ def save_validation_signals(
     """Atomically retain one latest record for each deterministic plan."""
 
     path = Path(path)
-    records = _load_signal_records(path)
+    try:
+        records = _load_signal_records(path)
+    except SignalHistoryError as error:
+        return {
+            "status": "FAILED", "reason": str(error),
+            "saved_count": 0, "total_count": None
+        }
+
+    original_count = len(records)
 
     saved_count = 0
 
@@ -576,26 +714,20 @@ def save_validation_signals(
         if not plan_id or record.get("entry_reference") is None:
             continue
 
-        existing_lifecycle = (
-            records.get(plan_id, {}).get("lifecycle")
-        )
-        if existing_lifecycle:
-            record["lifecycle"] = existing_lifecycle
+        if plan_id in records:
+            continue
 
         records[plan_id] = record
         saved_count += 1
 
     try:
         _save_signal_records(records, path)
-    except OSError:
-        try:
-            path.with_suffix(".tmp").unlink(missing_ok=True)
-        except OSError:
-            pass
+    except (OSError, UnicodeError):
         return {
             "status": "FAILED",
+            "reason": "VALIDATION_HISTORY_WRITE_FAILED",
             "saved_count": 0,
-            "total_count": len(records)
+            "total_count": original_count
         }
 
     return {
@@ -618,7 +750,10 @@ def replay_saved_signals(signal_records, bars_by_ticker, **kwargs):
         bars = bars_by_ticker.get(ticker)
         if bars is None:
             continue
-        results.append(replay_trade_plan(signal, bars, **kwargs))
+        replay = replay_trade_plan(signal, bars, **kwargs)
+        replay["actionability_status"] = signal.get("actionability_status")
+        replay["integrity_status"] = signal.get("integrity_status")
+        results.append(replay)
 
     return results
 
@@ -639,6 +774,10 @@ def summarize_replay_results(results, score_key="trade_quality"):
         matching = []
 
         for result in results:
+            if (result.get("status") == "INSUFFICIENT_HISTORY"
+                    or result.get("integrity_status") == "FAIL"
+                    or result.get("actionability_status") not in (None, "WATCH", "RECHECK_REQUIRED")):
+                continue
             score = (result.get("scores") or {}).get(score_key)
             if score is None:
                 continue
@@ -655,6 +794,7 @@ def summarize_replay_results(results, score_key="trade_quality"):
                 result[target_key]
                 for result in entered
                 if result.get(target_key)
+                and result[target_key].get("outcome") in {"STOP", "TARGET", "TIME_EXIT"}
             ]
             wins = sum(
                 outcome["outcome"] == "TARGET"

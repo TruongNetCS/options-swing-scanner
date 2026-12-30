@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import requests
+from scan_controls import record_request
 
 from datetime import (
     date,
@@ -52,6 +53,10 @@ _calendar_metadata = None
 _calendar_failure = None
 
 _SESSION_CLOSE_UNSET = object()
+
+
+class EarningsRequestError(RuntimeError):
+    """Safe provider failure code for reports and cached failures."""
 
 
 class EarningsCalendarUnavailable(
@@ -636,7 +641,7 @@ def load_saved_cache(
         return (
             None,
             "CACHE_READ_FAILED: "
-            f"{error}"
+            f"{type(error).__name__}"
         )
 
     return validate_cache_payload(
@@ -757,8 +762,14 @@ def record_confirmed_event(ticker, event, now_utc):
     previous = tickers.get(ticker, {}) or {}
     previous_date = previous.get("earnings_date")
     current_date = event.get("earnings_date")
+    prior_period = (previous.get("event") or {}).get("fiscal_date_ending")
+    period = event.get("fiscal_date_ending")
+    try:
+        new_period = date.fromisoformat(str(prior_period)) != date.fromisoformat(str(period))
+    except ValueError:
+        new_period = False
     date_changed = bool(
-        previous_date and previous_date != current_date
+        previous_date and previous_date != current_date and not new_period
     )
 
     record = {
@@ -771,14 +782,14 @@ def record_confirmed_event(ticker, event, now_utc):
         "source": CACHE_SOURCE,
         "confirmed_at_utc": (
             previous.get("confirmed_at_utc")
-            if previous_date == current_date
+            if previous_date == current_date and not new_period
             else format_utc_timestamp(now_utc)
         ),
         "last_seen_at_utc": format_utc_timestamp(now_utc),
         "previous_earnings_date": (
             previous_date
             if date_changed
-            else previous.get("previous_earnings_date")
+            else None if new_period else previous.get("previous_earnings_date")
         ),
         "date_changed": date_changed
     }
@@ -792,6 +803,7 @@ def record_confirmed_event(ticker, event, now_utc):
 
     return {
         "prior_confirmed_earnings_date": previous_date,
+        "new_fiscal_period": new_period,
         "earnings_date_changed": date_changed
     }
 
@@ -866,13 +878,14 @@ def fetch_earnings_calendar_snapshot(
             ALPHA_VANTAGE_API_KEY
     }
 
-    response = requests.get(
-        url,
-        params=params,
-        timeout=30
-    )
-
-    response.raise_for_status()
+    try:
+        record_request("Earnings")
+        response = requests.get(url, params=params, timeout=30)
+        response.raise_for_status()
+    except requests.RequestException as error:
+        status = getattr(error.response, "status_code", None)
+        code = f"EARNINGS_HTTP_{status}" if isinstance(status, int) else "EARNINGS_REQUEST_FAILED"
+        raise EarningsRequestError(code) from None
 
     text = (
         response.text.strip()
@@ -886,24 +899,7 @@ def fetch_earnings_calendar_snapshot(
         )
 
     if text.startswith("{"):
-
-        try:
-            data = response.json()
-
-        except Exception:
-            data = {}
-
-        message = (
-            data.get("Information")
-            or data.get("Note")
-            or data.get("Error Message")
-            or text
-        )
-
-        raise RuntimeError(
-            "Alpha Vantage API response: "
-            f"{message}"
-        )
+        raise EarningsRequestError("EARNINGS_PROVIDER_ERROR")
 
     reader = csv.DictReader(
         io.StringIO(text)
@@ -1077,7 +1073,7 @@ def fetch_earnings_calendar_snapshot(
         print(
             "Earnings DATA WARNING - "
             "Could not save calendar cache - "
-            f"{error}"
+            f"{type(error).__name__}"
         )
 
     return {
@@ -1208,9 +1204,7 @@ def get_calendar_snapshot(
         )
 
         calendar_error = EarningsCalendarUnavailable(
-            "Could not establish the official "
-            "market-session close: "
-            f"{error}",
+            "MARKET_SESSION_CLOSE_UNAVAILABLE",
             data_status="CALENDAR_UNAVAILABLE",
             cache_rejection_reason=
                 rejection_reason,
@@ -1430,9 +1424,7 @@ def get_calendar_snapshot(
         )
 
         calendar_error = EarningsCalendarUnavailable(
-            str(
-                error
-            ),
+            str(error) if isinstance(error, EarningsRequestError) else "EARNINGS_REFRESH_FAILED",
             data_status=data_status,
             cache_rejection_reason=
                 rejection_reason,
@@ -1567,12 +1559,10 @@ def get_earnings_lookup(
             "earnings_data_status":
                 error.data_status,
             "calendar_metadata": metadata,
-            "error": str(
-                error
-            )
+            "error": str(error)
         }
 
-    except Exception as error:
+    except Exception:
         scan_context = build_scan_context(
             now_utc,
             None
@@ -1588,9 +1578,7 @@ def get_earnings_lookup(
                 "horizon": CACHE_HORIZON,
                 **scan_context
             },
-            "error": str(
-                error
-            )
+            "error": "EARNINGS_LOOKUP_FAILED"
         }
 
     ticker = ticker.upper()
@@ -1690,6 +1678,7 @@ def get_earnings_lookup(
     metadata["event_continuity_status"] = (
         "DATE_CHANGED"
         if continuity["earnings_date_changed"]
+        else "NEW_FISCAL_PERIOD" if continuity["new_fiscal_period"]
         else "CONFIRMED"
     )
 
@@ -1883,5 +1872,5 @@ if __name__ == "__main__":
 
         print(
             f"Earnings lookup failed: "
-            f"{e}"
+            f"{type(e).__name__}"
         )

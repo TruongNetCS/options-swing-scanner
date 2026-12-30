@@ -1,4 +1,8 @@
 import os
+import json
+import math
+from collections import Counter, defaultdict
+from pathlib import Path
 import requests
 import pandas as pd
 
@@ -11,7 +15,9 @@ from datetime import (
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
-from options_chain import get_market_session_close
+from config import ALPACA_HISTORY_DELAY_MINUTES, DAILY_BATCH_SIZE
+from scan_controls import alpaca_get, next_page
+from options_chain import get_market_session_close, get_recent_market_sessions
 
 
 # ==========================================
@@ -35,7 +41,6 @@ ALPACA_DATA_URL = (
 )
 
 DAILY_ALIGNMENT_LOOKBACK_SESSIONS = 60
-DAILY_BAR_DELAY_MINUTES = 16
 
 
 def _daily_session_dates(df):
@@ -132,11 +137,21 @@ def validate_daily_session_alignment(
     }
 
 
+def expected_completed_session(now_utc):
+    """Walk back over weekends, holidays and sessions still awaiting delayed bars."""
+    today = now_utc.astimezone(ZoneInfo("America/New_York")).date()
+    for offset in range(15):
+        session = today - timedelta(days=offset)
+        if session.weekday() < 5 and is_daily_bar_complete(session, now_utc=now_utc):
+            return session
+    raise RuntimeError("No completed Alpaca session found")
+
+
 def is_daily_bar_complete(
     session_date,
     now_utc=None,
     market_session_close=None,
-    delay_minutes=DAILY_BAR_DELAY_MINUTES
+    delay_minutes=ALPACA_HISTORY_DELAY_MINUTES
 ):
     """Use the official session close, including early closes."""
 
@@ -161,389 +176,158 @@ def is_daily_bar_complete(
 # GET DAILY STOCK BARS
 # ==========================================
 
-def get_daily_bars(
-    ticker,
-    days=120
-):
-    """
-    Fetch split-adjusted daily stock bars
-    from Alpaca's SIP historical feed.
-
-    The scanner is designed to run after
-    market close.
-
-    On free Alpaca access, SIP historical
-    data must be at least 15 minutes old,
-    so the request ends 16 minutes before
-    the current time.
-
-    Returns the same main column names used
-    by the rest of the scanner:
-        open
-        high
-        low
-        close
-        volume
-        timestamp
-        date
-    """
-
-    # ======================================
-    # VALIDATE API KEYS
-    # ======================================
-
-    if (
-        not ALPACA_API_KEY
-        or not ALPACA_SECRET_KEY
-    ):
-
-        raise RuntimeError(
-            "Alpaca API keys not found "
-            "in .env"
-        )
+CACHE_DIR = Path(__file__).with_name("daily_cache")
+EASTERN = ZoneInfo("America/New_York")
 
 
-    # ======================================
-    # DATE RANGE
-    # ======================================
-
-    now_et = datetime.now(
-        ZoneInfo(
-            "America/New_York"
-        )
-    )
-
-
-    # Go farther back than requested because
-    # weekends and holidays do not have bars.
-    start_date = (
-        now_et.date()
-        - timedelta(
-            days=days * 2
-        )
-    )
+def _validated_rows(rows):
+    by_day = {}
+    for row in rows:
+        stamp = datetime.fromisoformat(row["t"])
+        if stamp.tzinfo is None:
+            raise ValueError("Missing daily bar timezone")
+        day = stamp.astimezone(EASTERN).date()
+        prices = [row[k] for k in ("o", "h", "l", "c", "v")]
+        if (not all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in prices)
+                or row["l"] > min(row["o"], row["c"]) or row["h"] < max(row["o"], row["c"])
+                or day in by_day):
+            raise ValueError("Invalid daily bar")
+        by_day[day] = row
+    return by_day
 
 
-    # Free historical SIP access is delayed.
-    # End safely outside the 15-minute window.
-    safe_end = (
-        datetime.now(
-            timezone.utc
-        )
-        - timedelta(
-            minutes=16
-        )
-    )
+def _cache_path(symbol, days):
+    # Hex makes even punctuation and Windows reserved names safe as filenames.
+    return CACHE_DIR / f"{symbol.encode().hex()}-{days}.json"
 
 
-    # ======================================
-    # ALPACA REQUEST
-    # ======================================
-
-    url = (
-        f"{ALPACA_DATA_URL}"
-        f"/v2/stocks/{ticker}/bars"
-    )
-
-
-    headers = {
-
-        "APCA-API-KEY-ID":
-            ALPACA_API_KEY,
-
-        "APCA-API-SECRET-KEY":
-            ALPACA_SECRET_KEY
-    }
+def _load_daily(symbol, days):
+    try:
+        data = json.loads(_cache_path(symbol, days).read_text(encoding="utf-8"))
+        if data["key"] != [symbol, "sip", "split", "1Day"]:
+            return {}
+        rows = _validated_rows(data["bars"])
+        if len(rows) == days and data["session"] == max(rows).isoformat():
+            return rows
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        pass
+    return {}
 
 
-    params = {
-
-        "timeframe":
-            "1Day",
-
-        "start":
-            start_date.isoformat(),
-
-        "end":
-            safe_end.isoformat(),
-
-        # Massive adjusted=true was being
-        # used previously. Split adjustment
-        # keeps historical prices useful for
-        # technical analysis without dividend
-        # back-adjustment.
-        "adjustment":
-            "split",
-
-        # Consolidated US exchange data.
-        "feed":
-            "sip",
-
-        "sort":
-            "asc",
-
-        "limit":
-            10000
-    }
+def _save_daily(symbol, rows):
+    path = _cache_path(symbol, len(rows))
+    try:
+        CACHE_DIR.mkdir(exist_ok=True)
+        payload = {"key": [symbol, "sip", "split", "1Day"],
+                   "session": max(rows).isoformat(), "bars": list(rows.values())}
+        temp = path.with_suffix(f".{os.getpid()}.tmp")
+        temp.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+        temp.replace(path)
+    except (OSError, ValueError) as error:
+        print(f"{symbol}: Daily cache write failed ({type(error).__name__})")
 
 
-    response = requests.get(
-        url,
-        params=params,
-        headers=headers,
-        timeout=30
-    )
-
-
-    # ======================================
-    # HANDLE ERRORS
-    # ======================================
-
-    if response.status_code != 200:
-
-        print(
-            f"{ticker}: Alpaca daily-bar "
-            f"request failed."
-        )
-
-        print(
-            f"HTTP Status: "
-            f"{response.status_code}"
-        )
-
-        try:
-
-            print(
-                "API Response:",
-                response.json()
-            )
-
-        except Exception:
-
-            print(
-                "API Response:",
-                response.text
-            )
-
-
+def _fetch_daily(symbols, start, end):
+    params = {"symbols": ",".join(symbols), "timeframe": "1Day",
+              "start": start.isoformat(), "end": end.isoformat(),
+              "adjustment": "split", "feed": "sip", "sort": "asc", "limit": 10000}
+    headers = {"APCA-API-KEY-ID": ALPACA_API_KEY, "APCA-API-SECRET-KEY": ALPACA_SECRET_KEY}
+    pages = {s: [] for s in symbols}
+    seen = set()
+    while True:
+        response = alpaca_get(f"{ALPACA_DATA_URL}/v2/stocks/bars", params=params.copy(),
+                              headers=headers, timeout=30)
         response.raise_for_status()
-
-
-    # ======================================
-    # PARSE RESPONSE
-    # ======================================
-
-    data = response.json()
-
-
-    results = data.get(
-        "bars",
-        []
-    )
-
-
-    if not results:
-
-        print(
-            f"{ticker}: "
-            f"No Alpaca daily bars returned."
-        )
-
-        return None
-
-
-    # ======================================
-    # DATAFRAME
-    # ======================================
-
-    df = pd.DataFrame(
-        results
-    )
-
-
-    # Alpaca uses short OHLCV field names,
-    # just like Massive did.
-    df = df.rename(
-        columns={
-
-            "o": "open",
-
-            "h": "high",
-
-            "l": "low",
-
-            "c": "close",
-
-            "v": "volume",
-
-            "t": "timestamp",
-
-            "vw": "vwap",
-
-            "n": "trade_count"
-        }
-    )
-
-
-    # ======================================
-    # VALIDATE REQUIRED COLUMNS
-    # ======================================
-
-    required_columns = [
-
-        "open",
-
-        "high",
-
-        "low",
-
-        "close",
-
-        "volume",
-
-        "timestamp"
-    ]
-
-
-    for column in required_columns:
-
-        if column not in df.columns:
-
-            raise RuntimeError(
-                f"{ticker}: "
-                f"Missing Alpaca column "
-                f"{column}"
-            )
-
-
-    # ======================================
-    # TIMESTAMP / DATE
-    # ======================================
-
-    df["timestamp"] = (
-        pd.to_datetime(
-            df["timestamp"],
-            utc=True
-        )
-    )
-
-
-    df["date"] = (
-        df["timestamp"]
-        .dt.tz_convert(
-            "America/New_York"
-        )
-        .dt.tz_localize(
-            None
-        )
-    )
-
-
-    # ======================================
-    # REMOVE POSSIBLE DUPLICATES
-    # ======================================
-
-    df = (
-        df
-        .drop_duplicates(
-            subset=[
-                "date"
-            ],
-            keep="last"
-        )
-        .sort_values(
-            "date"
-        )
-        .reset_index(
-            drop=True
-        )
-    )
-
-
-    # ======================================
-    # PROTECT AGAINST PARTIAL DAILY BAR
-    # ======================================
-
-    latest_date = (
-        df.iloc[-1]["date"].date()
-    )
-
-    market_data_safe = True
-
-    if latest_date == now_et.date():
-        try:
-            market_data_safe = is_daily_bar_complete(
-                latest_date
-            )
-        except Exception as error:
-            market_data_safe = False
-            print(
-                f"{ticker}: Could not verify the official "
-                "session close; treating the current daily bar "
-                f"as incomplete ({type(error).__name__})."
-            )
-
-
-    if (
-        latest_date
-        == now_et.date()
-        and not market_data_safe
-    ):
-
-        print(
-            f"{ticker}: "
-            f"Removing incomplete current-day "
-            f"daily bar."
-        )
-
-
-        df = df[
-            df["date"].dt.date
-            < now_et.date()
-        ].copy()
-
-
-    if df.empty:
-
-        return None
-
-
-    # ======================================
-    # KEEP REQUESTED HISTORY
-    # ======================================
-
-    df = (
-        df.tail(
-            days
-        )
-        .reset_index(
-            drop=True
-        )
-    )
-
-
-    # ======================================
-    # DIAGNOSTIC CHECK
-    # ======================================
-
-    latest = df.iloc[-1]
-
-
-    print(
-        f"{ticker}: "
-        f"Latest daily bar "
-        f"{latest['date'].date()} | "
-        f"Close "
-        f"${latest['close']:.2f}"
-    )
-
-
+        data = response.json()
+        bars = data.get("bars") if isinstance(data, dict) else None
+        if not isinstance(bars, dict) or (seen and not any(bars.values())):
+            raise ValueError("Missing daily page")
+        for symbol, rows in bars.items():
+            if symbol in pages and isinstance(rows, list):
+                pages[symbol].extend(rows)
+        token = next_page(data, seen)
+        if token is None:
+            return pages
+        params["page_token"] = token
+
+
+def _daily_frame(rows, sessions):
+    df = pd.DataFrame([rows[day] for day in sessions]).rename(columns={
+        "o": "open", "h": "high", "l": "low", "c": "close", "v": "volume",
+        "t": "timestamp", "vw": "vwap", "n": "trade_count"})
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
+    df["date"] = df["timestamp"].dt.tz_convert(EASTERN).dt.tz_localize(None)
     return df
 
 
-# ==========================================
-# DIRECT TEST
-# ==========================================
+def get_daily_batch(symbols, expected, now_utc, days=120, stats=None):
+    """Use only complete, calendar-verified SIP histories. Never promote partial pages."""
+    if not is_daily_bar_complete(expected, now_utc=now_utc):
+        raise ValueError("Daily session not complete")
+    sessions = get_recent_market_sessions(expected, count=days)
+    if len(sessions) != days or sessions[-1] != expected:
+        raise ValueError("Incomplete daily calendar")
+    end = min(now_utc - timedelta(minutes=ALPACA_HISTORY_DELAY_MINUTES),
+              datetime.combine(expected, datetime.max.time(), tzinfo=EASTERN))
+    frames, cached = {}, {}
+    counts = stats.daily if stats is not None else Counter()
+    groups = defaultdict(list)
+    for symbol in dict.fromkeys(symbols):
+        rows = _load_daily(symbol, days)
+        if tuple(sorted(rows)) == sessions:
+            frames[symbol] = _daily_frame(rows, sessions)
+            counts["reused"] += 1
+            continue
+        # Re-fetch the last shared session to detect split adjustments.
+        overlap = max(rows) if rows else None
+        if overlap in sessions and overlap < expected and all(d in rows for d in sessions if d <= overlap):
+            cached[symbol] = rows
+            groups[overlap].append(symbol)
+        else:
+            groups[sessions[0]].append(symbol)
+
+    def download(batch, start):
+        try:
+            pages = _fetch_daily(batch, start, end)
+        except (requests.RequestException, ValueError) as error:
+            print(f"Daily batch incomplete ({type(error).__name__}) | {', '.join(batch)}")
+            counts["excluded"] += len(batch)
+            return
+        reload_symbols = []
+        for symbol in batch:
+            try:
+                fresh = _validated_rows(pages[symbol])
+                if sorted(fresh) != [day for day in sessions if day >= start]:
+                    raise ValueError("Missing or unexpected sessions")
+                if start != sessions[0]:
+                    prior = cached[symbol]
+                    if any(prior[start][key] != fresh[start][key] for key in ("o", "h", "l", "c", "v")):
+                        reload_symbols.append(symbol)
+                        continue
+                    fresh = prior | fresh
+                rows = {day: fresh[day] for day in sessions}
+                frames[symbol] = _daily_frame(rows, sessions)
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                print(f"{symbol}: Incomplete daily history, excluded")
+                counts["excluded"] += 1
+                continue
+            counts["full" if start == sessions[0] else "updated"] += 1
+            _save_daily(symbol, rows)
+        if reload_symbols:
+            download(reload_symbols, sessions[0])
+
+    size = max(1, DAILY_BATCH_SIZE)
+    for start, group in groups.items():
+        for index in range(0, len(group), size):
+            download(group[index:index + size], start)
+    return frames
+
+
+def get_daily_bars(ticker, days=120):
+    """Standalone single-symbol entry point using the same session checks."""
+    now = datetime.now(timezone.utc)
+    return get_daily_batch([ticker], expected_completed_session(now), now, days).get(ticker)
+
 
 if __name__ == "__main__":
 

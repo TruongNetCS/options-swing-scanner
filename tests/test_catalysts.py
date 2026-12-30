@@ -1,4 +1,7 @@
 import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
+import catalysts
 
 from catalysts import (
     classify_title_relevance,
@@ -9,6 +12,25 @@ from catalysts import (
 
 
 class CatalystInputIntegrityTests(unittest.TestCase):
+
+    @patch("catalysts.requests.get")
+    def test_bad_dates_cannot_displace_valid_duplicate(self, get):
+        now = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        title = "Microsoft expands its cloud platform"
+        rows = [{"title": title, "tickers": ["MSFT"], "published_utc": stamp}
+                for stamp in ("2026-12-29", "2026-12-29T10:00:00", "2026-12-29T12Z",
+                              "2026-12-30T01:00:00Z", "2026-11-10T01:00:00Z", "2026-12-29T10:00:00Z")]
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"results": rows}
+        rejected = {}
+        articles = catalysts.get_recent_news("MSFT", limit=1, now_utc=now, rejected=rejected)
+        self.assertEqual([a["published_utc"] for a in articles], [rows[-1]["published_utc"]])
+        self.assertEqual(rejected, {"MALFORMED": 3, "FUTURE": 1, "STALE": 1})
+        get.return_value.json.return_value = {"results": []}
+        self.assertEqual(catalysts.get_recent_news("MSFT"), [])
+        get.return_value.json.return_value = {"status": "ERROR"}
+        with self.assertRaises(RuntimeError):
+            catalysts.get_recent_news("MSFT")
 
     def test_repairs_common_mojibake(self):
         self.assertEqual(

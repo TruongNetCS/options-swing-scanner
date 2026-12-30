@@ -1,4 +1,6 @@
 import unittest
+from unittest.mock import patch
+from market_data import expected_completed_session
 
 from datetime import date, datetime, timezone
 
@@ -59,6 +61,16 @@ class DailyMarketIntegrityTests(unittest.TestCase):
         self.assertEqual(result["status"], "ALIGNED")
         self.assertEqual(result["aligned_session_count"], 4)
 
+    @patch("market_data.get_market_session_close")
+    def test_expected_session_accounts_for_holiday_and_early_close(self, close):
+        close.side_effect = lambda day, **kw: {
+            date(2026, 11, 27): datetime(2026, 11, 27, 18, tzinfo=timezone.utc),
+            date(2026, 11, 25): datetime(2026, 11, 25, 21, tzinfo=timezone.utc),
+        }.get(day)
+        now = datetime(2026, 11, 27, 18, 19, tzinfo=timezone.utc)
+        self.assertEqual(expected_completed_session(now), date(2026, 11, 25))
+        self.assertEqual(expected_completed_session(now.replace(minute=20)), now.date())
+
     def test_early_close_uses_official_close_plus_delay(self):
         early_close = datetime(
             2026, 11, 27, 18, 0, tzinfo=timezone.utc
@@ -67,7 +79,7 @@ class DailyMarketIntegrityTests(unittest.TestCase):
         self.assertFalse(is_daily_bar_complete(
             date(2026, 11, 27),
             now_utc=datetime(
-                2026, 11, 27, 18, 15, tzinfo=timezone.utc
+                2026, 11, 27, 18, 19, tzinfo=timezone.utc
             ),
             market_session_close=early_close
         ))
@@ -75,7 +87,7 @@ class DailyMarketIntegrityTests(unittest.TestCase):
         self.assertTrue(is_daily_bar_complete(
             date(2026, 11, 27),
             now_utc=datetime(
-                2026, 11, 27, 18, 16, tzinfo=timezone.utc
+                2026, 11, 27, 18, 20, tzinfo=timezone.utc
             ),
             market_session_close=early_close
         ))

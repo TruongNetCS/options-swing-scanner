@@ -2,6 +2,7 @@ import os
 import random
 import time
 import requests
+from scan_controls import record_request, next_page
 import numpy as np
 import pandas as pd
 
@@ -14,6 +15,8 @@ from datetime import (
 from pathlib import Path
 
 from dotenv import load_dotenv
+from config import ALPACA_HISTORY_DELAY_MINUTES
+from options_chain import get_market_session_close
 
 load_dotenv()
 
@@ -623,6 +626,7 @@ def download_intraday_window(
         page_token = None
         page_number = 1
 
+    seen_pages = {page_token} if page_token else set()
     while True:
         print(
             f"{ticker}: Downloading Alpaca "
@@ -642,6 +646,7 @@ def download_intraday_window(
             INTRADAY_MAX_REQUEST_ATTEMPTS
         ):
             try:
+                record_request("Alpaca")
                 response = session.get(
                     url,
                     headers=headers,
@@ -709,7 +714,9 @@ def download_intraday_window(
             )
 
         data = response.json()
-        results = data.get("bars", [])
+        results = data.get("bars")
+        if not isinstance(results, list) or (page_token and not results):
+            raise ValueError("Missing intraday page")
 
         print(
             f"{ticker}: Page {page_number}: "
@@ -718,9 +725,7 @@ def download_intraday_window(
         )
 
         all_results.extend(results)
-        page_token = data.get(
-            "next_page_token"
-        )
+        page_token = next_page(data, seen_pages)
 
         if not page_token:
             clear_intraday_checkpoint(
@@ -745,7 +750,8 @@ def download_intraday_window(
 
 def get_intraday_bars(
     ticker,
-    calendar_days=PROFILE_LOOKBACK_CALENDAR_DAYS
+    calendar_days=PROFILE_LOOKBACK_CALENDAR_DAYS,
+    *, expected_close=None
 ):
     """
     Fetch 30-minute historical stock bars from Alpaca SIP.
@@ -756,7 +762,7 @@ def get_intraday_bars(
 
     delayed_end = (
         datetime.now(timezone.utc)
-        - timedelta(minutes=20)
+        - timedelta(minutes=ALPACA_HISTORY_DELAY_MINUTES)
     )
     end_time = delayed_end.replace(
         minute=(delayed_end.minute // 30) * 30,
@@ -835,6 +841,12 @@ def get_intraday_bars(
                 )
             )
 
+            if expected_close is not None:
+                regular = filter_regular_session(cached_df)
+                regular = regular.loc[regular["datetime"] < expected_close]
+                if not latest_session_complete(regular, expected_close.date(), expected_close):
+                    cache_expired = True
+
             if (
                 cache_covers_start
                 and not cache_expired
@@ -854,6 +866,9 @@ def get_intraday_bars(
                         )
                     )
                 )
+                if expected_close is not None:
+                    # A later partial session in the cache must not hide gaps in the expected one.
+                    download_start = min(download_start, expected_close - timedelta(hours=8))
                 print(
                     f"{ticker}: Refreshing only the "
                     "missing recent intraday tail"
@@ -1623,8 +1638,9 @@ def build_volume_profile(
     profile from hourly bars.
 
     Each hourly candle's total volume is
-    distributed evenly across the price
-    bins touched by that candle.
+    distributed evenly across bins with positive price overlap.
+    Flat bars use the bin containing the price, with the profile
+    maximum included in the final bin.
     """
 
     selected = get_last_sessions(
@@ -1703,15 +1719,6 @@ def build_volume_profile(
         )
 
 
-        end_index = (
-            np.searchsorted(
-                edges,
-                bar_high,
-                side="left"
-            )
-        )
-
-
         start_index = max(
             0,
             min(
@@ -1721,41 +1728,15 @@ def build_volume_profile(
         )
 
 
-        end_index = max(
-            0,
-            min(
-                end_index,
-                bin_count - 1
-            )
-        )
-
-
-        covered_bins = list(
-            range(
-                start_index,
-                end_index + 1
-            )
-        )
-
-
-        if not covered_bins:
-
+        # The upper insertion point is exclusive. An exact high on an
+        # edge contributes nothing to the bin starting at that edge.
+        if bar_high == bar_low:
+            bin_volumes[start_index] += bar_volume
             continue
 
-
-        volume_per_bin = (
-            bar_volume
-            / len(
-                covered_bins
-            )
-        )
-
-
-        for index in covered_bins:
-
-            bin_volumes[
-                index
-            ] += volume_per_bin
+        stop = min(np.searchsorted(edges, bar_high, side="left"), bin_count)
+        if stop > start_index:
+            bin_volumes[start_index:stop] += bar_volume / (stop - start_index)
 
 
     price_low = edges[:-1]
@@ -2826,120 +2807,6 @@ def compare_reference_levels(
     return comparisons
 
 
-# ==========================================
-# NEAREST VOLUME ZONES
-# ==========================================
-
-def get_nearest_volume_zones(
-    volume_result
-):
-    """
-    Find the nearest major volume zone
-    above and below current price.
-    """
-
-    current_price = (
-        volume_result.get(
-            "current_price"
-        )
-    )
-
-
-    clusters = (
-        volume_result.get(
-            "confluence_clusters",
-            []
-        )
-    )
-
-
-    if (
-        current_price is None
-        or not clusters
-    ):
-
-        return {
-            "at_price": None,
-            "nearest_above": None,
-            "nearest_below": None
-        }
-
-
-    at_price = None
-
-    above = []
-
-    below = []
-
-
-    for cluster in clusters:
-
-        if (
-            cluster["low"]
-            <= current_price
-            <= cluster["high"]
-        ):
-
-            at_price = cluster
-
-
-        elif (
-            cluster["low"]
-            > current_price
-        ):
-
-            above.append(
-                cluster
-            )
-
-
-        elif (
-            cluster["high"]
-            < current_price
-        ):
-
-            below.append(
-                cluster
-            )
-
-
-    nearest_above = None
-
-    nearest_below = None
-
-
-    if above:
-
-        nearest_above = min(
-            above,
-            key=lambda x:
-                x["low"]
-                - current_price
-        )
-
-
-    if below:
-
-        nearest_below = min(
-            below,
-            key=lambda x:
-                current_price
-                - x["high"]
-        )
-
-
-    return {
-        "at_price":
-            at_price,
-
-        "nearest_above":
-            nearest_above,
-
-        "nearest_below":
-            nearest_below
-    }
-
-
 def calculate_adaptive_profile_bins(
     hourly,
     session_count,
@@ -3251,9 +3118,9 @@ def build_target_validation_context(
             "validation_clusters": []
         }
 
-    hourly = build_hourly_bars(
-        regular
-    )
+    if base_volume_result.get("session_close_utc"):
+        regular = regular.loc[regular["datetime"] < pd.Timestamp(base_volume_result["session_close_utc"])]
+    hourly = build_hourly_bars(regular)
 
     latest_session = str(
         regular["session_date"].max()
@@ -3295,17 +3162,35 @@ def build_target_validation_context(
 # MULTI-TIMEFRAME PROFILE
 # ==========================================
 
+def latest_session_complete(regular, session_date, close):
+    if close is None or datetime.now(timezone.utc) < close + timedelta(minutes=ALPACA_HISTORY_DELAY_MINUTES):
+        return False
+    local_close = pd.Timestamp(close).tz_convert("America/New_York")
+    expected = pd.date_range(local_close.replace(hour=9, minute=30), local_close,
+                             freq="30min", inclusive="left")
+    bars = regular.loc[regular["session_date"] == session_date]
+    numeric = bars[["open", "high", "low", "close", "volume"]].apply(pd.to_numeric, errors="coerce")
+    return (len(expected) > 0 and bars["datetime"].tolist() == expected.tolist()
+            and bool(np.isfinite(numeric.to_numpy(dtype=float)).all())
+            and bool((numeric > 0).all().all())
+            and bool((numeric["high"] >= numeric[["open", "low", "close"]].max(axis=1)).all())
+            and bool((numeric["low"] <= numeric[["open", "close"]].min(axis=1)).all()))
+
+
 def analyze_volume_profiles(
-    ticker
+    ticker, *, expected_session=None
 ):
     """
     Fetch data once and calculate
     20D, 60D and 120D profiles.
     """
 
-    raw = get_intraday_bars(
-        ticker
-    )
+    expected_close = None
+    if expected_session is not None:
+        expected_close = get_market_session_close(expected_session)
+        if expected_close is None:
+            return None
+    raw = get_intraday_bars(ticker, expected_close=expected_close)
 
 
     if raw is None:
@@ -3320,10 +3205,23 @@ def analyze_volume_profiles(
     )
 
 
-    hourly = build_hourly_bars(
-        regular
-    )
+    if regular is None or regular.empty:
+        return None
+    if expected_close is not None:
+        regular = regular.loc[regular["datetime"] < expected_close]
+        if regular.empty:
+            return None
+    session = regular["session_date"].max()
+    if expected_close is not None and session != expected_close.date():
+        return {"ticker": ticker, "latest_session_date": str(session), "session_complete": False}
+    close = expected_close or get_market_session_close(session)
+    if close is None:
+        return None
+    regular = regular.loc[regular["datetime"] < close]
+    if not latest_session_complete(regular, session, close):
+        return {"ticker": ticker, "latest_session_date": str(session), "session_complete": False}
 
+    hourly = build_hourly_bars(regular)
     latest_session_date = (
         regular[
             "session_date"
@@ -3383,6 +3281,8 @@ def analyze_volume_profiles(
         "ticker":
             ticker,
 
+        "session_complete": True,
+        "session_close_utc": close.isoformat(),
         "latest_session_date":
             str(
                 latest_session_date
@@ -3436,10 +3336,10 @@ if __name__ == "__main__":
         )
 
 
-        if result is None:
+        if not result or not result.get("session_complete"):
 
             print(
-                "No volume-profile "
+                "No complete volume-profile "
                 "data returned."
             )
 

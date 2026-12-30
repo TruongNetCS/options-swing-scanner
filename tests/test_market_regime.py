@@ -67,6 +67,32 @@ def make_benchmark(
 
 class MarketRegimeTests(unittest.TestCase):
 
+    def test_malformed_spy_fails_closed_with_or_without_expected_session(self):
+        valid = make_benchmark("BULLISH")
+        malformed_frames = [
+            [], {}, pd.DataFrame(),
+            valid.drop(columns=["date"]),
+            valid.assign(date="not a date"),
+            pd.concat([valid, valid[["date"]]], axis=1)
+        ]
+        for frame in malformed_frames:
+            for expected in (None, valid.iloc[-1]["date"].date()):
+                with self.subTest(type=type(frame).__name__, expected=expected):
+                    result = build_market_regime(
+                        {"SPY": frame, "QQQ": valid, "IWM": valid},
+                        expected_session=expected
+                    )
+                    self.assertEqual(result["status"], "UNAVAILABLE")
+                    self.assertEqual(calculate_market_regime_adjustment("BULLISH", result), 0)
+
+    def test_invalid_expected_session_fails_closed(self):
+        frames = {symbol: make_benchmark("BULLISH") for symbol in ("SPY", "QQQ", "IWM")}
+        for expected in ("bad date", "NaT", pd.NaT):
+            with self.subTest(expected=expected):
+                result = build_market_regime(frames, expected_session=expected)
+                self.assertEqual(result["status"], "UNAVAILABLE")
+                self.assertEqual(result["reason"], "REGIME_SESSION_INVALID")
+
     def test_confirmed_bullish_regime_is_high_confidence(self):
         frames = {
             "SPY": make_benchmark("BULLISH"),
