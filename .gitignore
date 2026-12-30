@@ -1,6 +1,24 @@
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
 .venv/
 __pycache__/
+.pytest_cache/
+*.pkl
+*.pickle
+.idea/
+.vscode/
+
+# Generated scanner reports and logs
+scan_output*.txt
+trade_report*.txt
+diagnostic_report*.txt
+*.log
+
+# Local scanner data
 intraday_cache/
 daily_cache/
 catalyst_cache.json
