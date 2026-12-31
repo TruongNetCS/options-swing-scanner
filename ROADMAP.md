@@ -1,80 +1,77 @@
-# Options Swing Scanner improvement roadmap
+# Options Swing Scanner roadmap
 
-The next release should make three results reproducible from saved inputs. Which candidates qualified? Where was price relative to each entry range? What happened after the scanner first observed the setup?
+**Current milestone — [v0.4.1 Development Preview](CHANGELOG.md)**
 
-This plan builds on stages 9–12 in [the implementation checklist](#implementation-checklist). The December 29, 2026 scan and offline regression checks provide the starting examples. The scanner remains analysis-only.
+The scanner runs on a fixed watchlist of 15 stocks. The next milestone is a controlled pilot of 50 dynamically selected symbols. The original watchlist will remain available for comparison.
 
-| Order | Milestone | Completion test |
-| --- | --- | --- |
-| 1 | Protect credentials and history | A failed request exposes no key and a later scan preserves completed outcomes. |
-| 2 | Make entry commentary reliable | Every displayed price relationship agrees with Python, including cached reports. |
-| 3 | Strengthen data integrity | Incomplete inputs produce explicit, tested decisions before ranking. |
-| 4 | Verify volume calculations | Synthetic bars produce the expected price bins, session coverage and target warnings. |
-| 4.1 | Prepare for larger scans | A repeat run reuses cached bars, respects request limits and reports incomplete batches. |
-| 4.2 | Expand the stock universe | Manual, Dynamic and Hybrid modes reproduce their expected ticker lists from saved inputs. |
-| 5 | Freeze a reproducible release | A saved fixture reproduces scores, grades, warnings and candidate order offline. |
-| 6 | Measure predictive value | A forward report compares frozen rules against a technical baseline on the same setups. |
+## Progress
+
+- **Implemented** — Phases 1–3 cover credential handling, replay history, entry commentary, and data integrity.
+- **Verification ongoing** — Phase 4 covers volume calculations and target coverage. Remaining checks can run alongside expansion.
+- **Implemented and tested** — Phase 4.1 covers batching, caching, request pacing, and cost controls. Live verification across trading sessions remains open.
+- **Next** — [Phase 4.2](#42-expand-the-stock-universe) adds stock discovery and configurable eligibility filters.
+- **Planned** — Phases 5 and 6 freeze the scoring rules and evaluate predictive performance.
+
+Checked items describe implemented behavior. Unchecked items identify work or verification still outstanding. The [implementation checklist](#implementation-checklist) groups features by subsystem.
 
 ## 1. Protect credentials and validation history
 
-Start here because each live run writes logs and reconciles old signals.
-
-- [ ] **Sanitize earnings errors.** In `earnings.py`, return a safe reason code and HTTP status. In `scanner.py`, log those fields. Simulate an HTTP 500 containing a dummy API key and verify it is absent from stdout, stderr, captured logs and reports.
-- [ ] **Preserve completed plans.** In `historical_replay.py`, retain terminal outcomes when the rolling 120-bar window advances. For unresolved plans with missing early bars, flag insufficient history. Test that a saved `TARGET_2_REACHED` survives a later scan whose bars begin months after entry.
-- [ ] **Preserve the first observation.** Keep the original scan timestamp and scores when the same plan ID recurs. Store later observations separately if needed. Test two scans of the same plan with different news and scores.
-- [ ] **Prevent replay look-ahead.** Use the scan timestamp and exchange calendar to find the first eligible full session. Test premarket, intraday, after-close, early-close and weekend scans. A scan at 3:56 p.m. Eastern cannot claim an entry from that day's full bar.
-
-Before any history migration, back up the 43 existing records. Audit them for incomplete windows, intraday observations and eligibility. Preserve uncertain records with explicit flags.
+- [x] Return safe earnings error codes and HTTP status. Test that a provider failure containing a dummy key cannot expose it in scanner output.
+- [x] Preserve completed plans when the 120-bar window advances. Flag unresolved plans with insufficient history.
+- [x] Keep the first observation time and original scores when a plan ID recurs.
+- [x] Use the scan time and exchange calendar to find the first eligible full session. Exclude earlier bars from replay.
+- [ ] Review flagged legacy observations before using them for performance comparisons. Back up local history before any migration.
 
 ## 2. Make Python authoritative for entry facts
 
-Capture these December 29 cases as offline fixtures before the next scan overwrites the reports.
+- [x] Derive price, range, distance, and trigger status in Python. Use the same entry facts for fresh and cached interpretations.
+- [x] Limit Claude’s volume interpretation to structure and risk. Validate cached responses against the expected schema.
+- [x] Test above-range, below-range, and exact-boundary cases for bullish and bearish plans.
+- [x] Compute volume metrics before requesting interpretation. Retain diagnostic results when interpretation fails.
+- [ ] Test report, console, and saved-plan agreement during a simulated Claude outage. Compare fallback adjustments before proposing any production scoring change.
 
-| Ticker | December 28 close | Entry range | Required result |
-| --- | ---: | ---: | --- |
-| AMZN | $274.04 | $275.90–$277.12 | Below range by $1.86, waiting for breakout |
-| TSLA | $385.83 | $377.68–$380.78 | Above range by $5.05, waiting for support retest |
+Reference cases from the December 28, 2026 close
 
-- [ ] Reuse `calculate_entry_range_status` from `volume_targets.py` before building the Claude payload. Render price, range, distance and trigger status directly from Python in both reports.
-- [ ] Limit Claude's volume response to interpretation of support, resistance and risk. Suppress contradictory commentary, including cached responses. Version the cache when changing the schema or prompt.
-- [ ] Test both fixtures, exact range boundaries, bearish setups, cache hits and Claude outages. Verify the console, report and saved plan agree.
-- [ ] Run deterministic volume calculations independently of the Claude request. Compare current and proposed results on failures. Obtain explicit approval before changing the production adjustment on that path.
+- **AMZN** — $274.04 was $1.86 below the $275.90–$277.12 range. The correct status was waiting for a breakout.
+- **TSLA** — $385.83 was $5.05 above the $377.68–$380.78 range. The correct status was waiting for a support retest.
 
 ## 3. Strengthen checks before ranking
 
-| Component | Work and regression test |
-| --- | --- |
-| Options | In `options_chain.py`, reject crossed, nonpositive and nonfinite quotes before scoring. A $2.10 bid with a $2.00 ask previously scored 100. Verify a valid neighboring contract survives. |
-| Earnings | In `integrity.py` and `reporting.py`, route stale, unavailable and unconfirmed calendars to `WAIT_FOR_EARNINGS_DATA`. Test that none reaches `FINAL_OPTIONS`. Use fiscal period when available to distinguish a new quarter from a revised date. |
-| News | Require a full timezone-aware publication timestamp before selection and deduplication. Skip the Claude request if no valid stories remain. Distinguish provider failure from an empty result. |
-| Daily data | Verify the expected completed SPY session against the calendar. Record downstream technical errors even after dates align. A forced calculation exception must prevent an overall `PASS`. |
-| Liquidity | Show missing daily option volume in the candidate summary and record the scoring components used. December 29 had 50 unavailable volume observations. Keep the existing normalization policy visible. |
+- [x] **Options** — Reject crossed, nonpositive, and nonfinite prices. A $2.10 bid against a $2.00 ask must fail while a valid neighboring contract survives.
+- [x] **Earnings** — Keep stale, unavailable, and unconfirmed calendars out of final candidates. Use fiscal periods to distinguish a new quarter from a revised date.
+- [x] **News** — Check full timezone-aware timestamps before selection and deduplication. Distinguish provider failure from an empty result and skip Claude when evidence is insufficient.
+- [x] **Daily data** — Verify SPY against the latest completed calendar session. A downstream technical calculation failure prevents an overall integrity pass.
+- [x] **Liquidity** — Disclose missing daily option volume, the scoring components used, and any normalization.
 
 ## 4. Verify volume profiles and target coverage
 
-- [ ] In `volume_profile.py`, check the final expected regular-session bar against the official close, including shortened sessions. Refresh an incomplete cache even when its file is less than 12 hours old. If coverage still fails, quarantine the profile before scoring.
-- [ ] Require sufficient distinct sessions for each advertised 20D, 60D and 120D profile. A single day must never produce three-timeframe confluence.
-- [ ] Correct the upper bin boundary using synthetic bars. With $1 bins, all volume from $100.00–$100.20 belongs in the $100–$101 bin. Test exact boundaries, flat bars and conservation of total volume.
-- [ ] Compare old and corrected profile levels, entry ranges, scores and rankings on identical inputs before release. Keep target validation report-only. In the AMZN fixture, 504 sessions still covered only 42.5% of T1 and 25.5% of T2. Display the uncovered portion explicitly.
+- [x] Check all expected regular-session bars through the official close, including early closes. Refresh incomplete caches regardless of age and quarantine profiles that remain incomplete.
+- [x] Correct the upper bin boundary. With $1 bins, all volume from $100.00–$100.20 belongs in the $100–$101 bin. Test exact boundaries, flat bars, and conservation of total volume.
+- [x] Keep target-path warnings separate from production scoring.
+- [ ] Verify that each 20-, 60-, and 120-session profile has sufficient distinct sessions. A single day must never produce three-timeframe confluence.
+- [ ] Replay identical saved inputs through the old and corrected bin calculations. Compare profile levels, entry ranges, scores, and rankings.
+- [ ] Display uncovered percentages explicitly. In the December 28 AMZN example, 504 sessions covered only 42.5% of the first target path and 25.5% of the second.
 
 ## 4.1. Prepare for larger scans
 
-Future work after volume verification. Keep the existing 15-stock list as the baseline throughout the rollout.
-
-- [ ] Batch and paginate Alpaca historical bars. Cache by symbol and session, update incrementally and respect the existing 20-minute buffer after the official close.
-- [ ] Pace requests within the Basic plan limit (currently 200 historical calls per minute). Test throttling, retries, missing pages and stale cache entries. Flag incomplete coverage and exclude unverified inputs.
-- [ ] Record runtime, request counts, exclusions by stage and Claude tokens. Test an option viability check after technical screening and before paid analysis. Preserve production scoring and compare results with the existing pipeline.
-- [ ] Make Claude usage limits configurable and report skipped analyses. Discovery and liquidity screening use Python only.
+- [x] Batch and paginate Alpaca daily bars. Cache by symbol and session, update incrementally, and respect the 20-minute delay after the official close.
+- [x] Pace Alpaca requests at 180 per minute by default. Test throttling, retries, missing pages, and stale data. Exclude unverified histories.
+- [x] Check option viability before paid catalyst analysis. Compare scores for qualifying contracts against the previous sequence.
+- [x] Record runtime, request counts, exclusions, Claude tokens, and skipped analyses. Support optional per-scan call limits and a soft token threshold.
+- [x] Verify same-session cache reuse. A second scan reused 18 histories and reproduced the same rankings, trade levels, and scores.
+- [ ] Verify incremental updates across consecutive live trading sessions against a fresh download.
 
 ## 4.2. Expand the stock universe
 
-Keep Manual as the default during validation. Consider Hybrid as the default only after comparing coverage, runtime, costs and outcomes with the baseline.
+**Target milestone — v0.4.2**
 
-| Mode | Ticker selection |
-| --- | --- |
-| Manual | Existing configured watchlist. |
-| Dynamic | Highest qualifying 20-session average dollar volume first, with ticker as the tie-breaker. |
-| Hybrid | Dynamic list plus the personal watchlist, deduplicated. The cap applies to the dynamic portion. All symbols must pass data-integrity checks. |
+Keep the current watchlist as the default during the pilot. Check that saved inputs reproduce the same ticker selection for each mode.
+
+- **Manual** — Use the existing configured watchlist.
+- **Dynamic** — Rank qualifying symbols by 20-session average dollar volume, breaking ties by ticker.
+- **Hybrid** — Combine the dynamic list with the personal watchlist and remove duplicates. Apply the cap to the dynamic portion. Every symbol must pass data-integrity checks.
+
+Consider Hybrid as the default only after comparing coverage, runtime, costs, and outcomes against the original watchlist. The following thresholds are proposals for the pilot.
 
 - [ ] Refresh active optionable US equities weekly through Alpaca's [assets endpoint](https://docs.alpaca.markets/us/reference/get-v2-assets-1) using `status=active`, `asset_class=us_equity` and `attributes=options_enabled`. Exclude OTC listings and make ETF inclusion configurable.
 - [ ] Put proposed settings in `universe_config.py`. Recalculate eligibility daily using completed sessions. Start with a $10 minimum close, optional maximum price, at least 252 sessions of history, and 20-session averages of at least 1 million shares and $50 million in daily dollar volume. Calculate dollar volume as the average of daily close times daily volume.
@@ -86,7 +83,7 @@ Keep Manual as the default during validation. Consider Hybrid as the default onl
 
 - [ ] Capture the current formulas, thresholds, weights, caps and fallback behavior before implementation. Review any change to scoring logic separately and obtain explicit approval.
 - [ ] Add a scanner version and ruleset versions to reports and saved signals. Include source session, scan time, data availability, score components, eligibility and exclusion reasons.
-- [ ] Run syntax checks, the narrowest regression test for each fix, then the full offline suite. The previous baseline was 144 passing tests. Add a mocked end-to-end run covering both December candidates and a provider outage.
+- [ ] Run syntax checks, the narrowest regression test for each fix, then the full offline suite. The v0.4.1 baseline is 184 passing tests. Add a mocked end-to-end run covering both December candidates and a provider outage.
 - [ ] Confirm a clean checkout includes all required modules and dependencies. Tag the verified release and retain the fixture outputs for future comparisons.
 
 ## 6. Validate the frozen release
@@ -103,115 +100,135 @@ The first validation deliverable is a monthly report showing how many plans qual
 
 ## Module reference
 
-- scanner.py: main pipeline
-- technicals.py: technical scoring and trade levels
-- market_data.py: Alpaca daily bars
-- catalysts.py: news retrieval and filtering
-- claude_ranker.py: catalyst analysis
-- options_chain.py: option-chain retrieval/filtering/scoring
-- volume_profile.py: volume-profile construction
-- claude_volume.py: Claude volume interpretation
-- claude_usage.py: Claude token accounting
+- `config.py` — Watchlist, request pacing, and Claude limits
+- `scan_controls.py` — Per-scan counters, retries, and usage controls
+- `claude_checks.py` — Shared input checks before Claude requests
+- `earnings.py` — Calendar freshness and event continuity
+- `integrity.py` — Candidate and scan integrity
+- `market_regime.py` — Benchmark context
+- `volume_targets.py` — Entry ranges and target coverage
+- `reporting.py`, `trade_report.py`, `diagnostic_report.py`, `scan_logging.py` — Status, reports, and logging
+- `historical_replay.py` — Plan history and replay
+- `scanner.py` — Main pipeline
+- `technicals.py` — Technical scoring and trade levels
+- `market_data.py` — Alpaca daily bars
+- `catalysts.py` — News retrieval and filtering
+- `claude_ranker.py` — Catalyst analysis
+- `options_chain.py` — Option-chain retrieval/filtering/scoring
+- `volume_profile.py` — Volume-profile construction
+- `claude_volume.py` — Claude volume interpretation
+- `claude_usage.py` — Claude token accounting
 
 ## Implementation checklist
 
-1. CORE TECHNICAL SCANNER
-   ├─ Daily Alpaca stock data                    ✓
-   ├─ RSI / ATR / EMA / relative volume          ✓
-   ├─ Structure classification                   ✓
-   ├─ Relative strength vs SPY                   ✓
-   ├─ Technical scoring                          ✓
-   └─ Entry / stop / target generation           ✓
+### 1. Core technical scanner
 
-2. NEWS + CATALYST PIPELINE
-   ├─ Massive news retrieval                     ✓
-   ├─ Target-company relevance filtering         ✓
-   ├─ DIRECT / INDIRECT classification           ✓
-   ├─ News timestamp validation                  ✓
-   ├─ Claude catalyst interpretation             ✓
-   ├─ Deterministic catalyst strength            ✓
-   ├─ Catalyst score adjustment                  ✓
-   └─ Catalyst cache                             ✓
+- [x] Daily Alpaca stock data
+- [x] RSI / ATR / EMA / relative volume
+- [x] Structure classification
+- [x] Relative strength vs SPY
+- [x] Technical scoring
+- [x] Entry / stop / target generation
 
-3. OPTIONS ANALYSIS
-   ├─ Alpaca option-chain retrieval              ✓
-   ├─ Call / put direction filtering             ✓
-   ├─ DTE filtering                              ✓
-   ├─ Delta filtering                            ✓
-   ├─ Bid / ask spread                           ✓
-   ├─ Open interest                              ✓
-   ├─ IV vs realized volatility                  ✓
-   ├─ Option quality score                       ✓
-   └─ Quote-data freshness                       ✓
+### 2. News + catalyst pipeline
 
-4. EARNINGS RISK
-   ├─ Earnings lookup                            ✓
-   ├─ Days-until-earnings                        ✓
-   ├─ Contract-vs-earnings handling              ✓
-   └─ Earnings-data freshness                    ✓
+- [x] Massive news retrieval
+- [x] Target-company relevance filtering
+- [x] DIRECT / INDIRECT classification
+- [x] News timestamp validation
+- [x] Claude catalyst interpretation
+- [x] Deterministic catalyst strength
+- [x] Catalyst score adjustment
+- [x] Catalyst cache
 
-5. HIGHER-TIMEFRAME VOLUME PROFILE
-   ├─ Alpaca SIP 30-minute bars                  ✓
-   ├─ 20D / 60D / 120D profiles                  ✓
-   ├─ POC / VAH / VAL                            ✓
-   ├─ HVN / LVN detection                        ✓
-   ├─ Multi-timeframe confluence                 ✓
-   ├─ Entry structure                            ✓
-   ├─ Stop structure                             ✓
-   ├─ Target structure                           ✓
-   ├─ Deterministic volume score                 ✓
-   └─ Claude volume interpretation               ✓
+### 3. Options analysis
 
-6. VOLUME TARGET VALIDATION
-   ├─ Address targets outside profile range      ✓
-   ├─ Extend / adapt historical profile          ✓
-   ├─ Better validate T1 / T2 path               ✓
-   └─ Avoid extra Claude calls                   ✓
+- [x] Alpaca option-chain retrieval
+- [x] Call / put direction filtering
+- [x] DTE filtering
+- [x] Delta filtering
+- [x] Bid / ask spread
+- [x] Open interest
+- [x] IV vs realized volatility
+- [x] Option quality score
+- [x] Quote-data freshness
 
-7. MARKET REGIME
-   ├─ SPY trend                                  ✓
-   ├─ Broad-market context                       ✓
-   ├─ Volatility context                         ✓
-   ├─ Bullish / neutral / bearish regime         ✓
-   └─ Bounded effect on trade quality            ✓
+### 4. Earnings risk
 
-8. FINAL TRADE QUALITY
-   ├─ Technical score                            ✓
-   ├─ Catalyst adjustment                        ✓
-   ├─ Option quality                             ✓
-   ├─ Earnings risk                              ✓
-   ├─ Volume adjustment                          ✓
-   ├─ Trade-quality score                        ✓
-   └─ Entry-trigger status                       ✓
+- [x] Earnings lookup
+- [x] Days-until-earnings
+- [x] Contract-vs-earnings handling
+- [x] Earnings-data freshness
 
+### 5. Higher-timeframe volume profile
 
-9. DATA FRESHNESS / INTEGRITY
-   ├─ 9.1 Daily stock-session alignment          ✓
-   ├─ 9.2 Volume-session alignment               ✓
-   ├─ 9.3 News timestamp integrity               ✓
-   ├─ 9.4 Option snapshot freshness              ✓
-   ├─ 9.5 Earnings-calendar freshness            ✓
-   └─ 9.6 Overall integrity summary              ✓
+- [x] Alpaca SIP 30-minute bars
+- [x] 20D / 60D / 120D profiles
+- [x] POC / VAH / VAL
+- [x] HVN / LVN detection
+- [x] Multi-timeframe confluence
+- [x] Entry structure
+- [x] Stop structure
+- [x] Target structure
+- [x] Deterministic volume score
+- [x] Claude volume interpretation
 
-10. FAILURE RESILIENCE
-    ├─ News API failure isolation                 ✓
-    ├─ Claude API failure isolation               ✓
-    ├─ Cache read/write failures                  ✓
-    ├─ Validate cached Claude output              ✓
-    ├─ Options API failures                       ✓
-    ├─ Volume API failures                        ✓
-    └─ Report-writing failures                    ✓
+### 6. Volume target validation
 
-11. FREEZE PRODUCTION LOGIC
-    ├─ Stop casual scoring changes
-    ├─ Lock formulas / thresholds
-    └─ Version the production scanner
+- [x] Address targets outside profile range
+- [x] Extend / adapt historical profile
+- [x] Better validate T1 / T2 path
+- [x] Avoid extra Claude calls
 
-12. VALIDATION
-    ├─ Historical replay                          ✓
-    ├─ Avoid look-ahead bias                      ✓
-    ├─ Conservative same-bar stop/target handling ✓
-    ├─ Measure results in R                       ✓
-    ├─ Compare scores vs outcomes                 ✓
-    ├─ Identify weak / useless features
-    └─ Forward / paper validation
+### 7. Market regime
+
+- [x] SPY trend
+- [x] Broad-market context
+- [x] Volatility context
+- [x] Bullish / neutral / bearish regime
+- [x] Bounded effect on trade quality
+
+### 8. Final trade quality
+
+- [x] Technical score
+- [x] Catalyst adjustment
+- [x] Option quality
+- [x] Earnings risk
+- [x] Volume adjustment
+- [x] Trade-quality score
+- [x] Entry-trigger status
+
+### 9. Data freshness / integrity
+
+- [x] 9.1 Daily stock-session alignment
+- [x] 9.2 Volume-session alignment
+- [x] 9.3 News timestamp integrity
+- [x] 9.4 Option snapshot freshness
+- [x] 9.5 Earnings-calendar freshness
+- [x] 9.6 Overall integrity summary
+
+### 10. Failure resilience
+
+- [x] News API failure isolation
+- [x] Claude API failure isolation
+- [x] Cache read/write failures
+- [x] Validate cached Claude output
+- [x] Options API failures
+- [x] Volume API failures
+- [x] Report-writing failures
+
+### 11. Freeze production logic
+
+- [ ] Stop casual scoring changes
+- [ ] Lock formulas / thresholds
+- [ ] Version the production scanner
+
+### 12. Validation
+
+- [x] Historical replay
+- [x] Avoid look-ahead bias
+- [x] Conservative same-bar stop/target handling
+- [x] Measure results in R
+- [x] Compare scores vs outcomes
+- [ ] Identify weak / useless features
+- [ ] Forward / paper validation
